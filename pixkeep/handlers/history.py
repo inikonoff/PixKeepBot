@@ -66,14 +66,31 @@ async def _uploads_list_view(uid: int) -> tuple[str, InlineKeyboardMarkup | None
     return "📂 Последние загрузки — выбери:", InlineKeyboardMarkup(inline_keyboard=kb)
 
 
-def _upload_detail_view(u: dict) -> tuple[str, InlineKeyboardMarkup]:
+async def _account_line(uid: int, u: dict) -> str:
+    """Which Google account this upload went to (by e-mail). The account may
+    have been disconnected since, hence the fallback."""
+    try:
+        accounts = await db.list_accounts(uid)
+    except Exception:
+        logging.exception("account lookup failed")
+        return "👤 Аккаунт: не удалось определить"
+    email = next((a["email"] for a in accounts if a["id"] == u.get("account_id")), None)
+    return f"👤 Аккаунт: {email}" if email else "👤 Аккаунт: отключён"
+
+
+async def _detail_view(u: dict, uid: int) -> tuple[str, InlineKeyboardMarkup]:
+    return _upload_detail_view(u, await _account_line(uid, u))
+
+
+def _upload_detail_view(u: dict, account_line: str = "") -> tuple[str, InlineKeyboardMarkup]:
     names = [f["name"] for f in _real(u["files"])]
     shown = ", ".join(names[:15]) + (f" … и ещё {len(names) - 15}" if len(names) > 15 else "")
     access = ("🔓 доступ по ссылке открыт" if u.get("shared", True)
               else "🔒 доступ по ссылке закрыт")
     text = (
         f"📁 {u['folder_name']}\n{texts.fmt_dt(u['created_at'])} · файлов: {len(names)}\n"
-        f"{access}\n\nФайлы: {shown}\n\n{u['link']}"
+        + (f"{account_line}\n" if account_line else "")
+        + f"{access}\n\nФайлы: {shown}\n\n{u['link']}"
     )
     comment = u.get("comment")
     if comment:
@@ -128,7 +145,7 @@ async def on_upload_open(cq: CallbackQuery):
     if not u:
         await cq.answer("Загрузка не найдена", show_alert=True)
         return
-    text, kb = _upload_detail_view(u)
+    text, kb = await _detail_view(u, cq.from_user.id)
     await cq.message.edit_text(text, reply_markup=kb, disable_web_page_preview=True)
     await cq.answer()
 
@@ -165,7 +182,7 @@ async def on_upload_share_toggle(cq: CallbackQuery):
         logging.exception("share toggle failed")
         await cq.answer(f"Ошибка: {e}"[:190], show_alert=True)
         return
-    text, kb = _upload_detail_view(u)
+    text, kb = await _detail_view(u, cq.from_user.id)
     await cq.message.edit_text(text, reply_markup=kb, disable_web_page_preview=True)
     await cq.answer(note)
 
@@ -324,7 +341,7 @@ async def on_comment_delete(cq: CallbackQuery):
         logging.exception("comment delete failed")
         await cq.answer(f"Ошибка: {e}"[:190], show_alert=True)
         return
-    text, kb = _upload_detail_view(u)
+    text, kb = await _detail_view(u, cq.from_user.id)
     await cq.message.edit_text(text, reply_markup=kb, disable_web_page_preview=True)
     await cq.answer("Комментарий удалён")
 
