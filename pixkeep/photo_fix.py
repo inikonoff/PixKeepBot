@@ -29,7 +29,7 @@ DARK_MEDIAN = 85        # ...or median luma below this = dark photo
 TARGET_P20 = 82         # shadow lift tries to bring the 20th percentile here
 MAX_STRENGTH = 3.5      # cap on lift (limits noise blow-up)
 ALWAYS_MIN_STRENGTH = 1.0  # "always" mode: at least this much lift
-MAX_PIXELS = 40_000_000  # skip anything bigger (memory on small hosts)
+MAX_PIXELS = 24_000_000  # skip anything bigger (decoded RGB ×2 ≈ 150 MB; the host has 512 MB)
 JPEG_QUALITY = 95
 
 
@@ -61,7 +61,9 @@ def normalize_orientation(src: str, dst: str) -> bool:
     photo isn't stored upright. Needed before metadata cleaning: `exiftool
     -all=` also deletes the Orientation tag, which would leave portrait
     shots lying on their side. Returns True if dst was written.
-    JPEG is re-saved at quality 95 (same chroma sampling + ICC profile)."""
+    JPEG is re-saved at quality 95 (same chroma sampling + ICC profile).
+    Photos above MAX_PIXELS are NOT decoded (a 36 MP frame needs ~280 MB for
+    this): strip_exif keeps their Orientation tag instead, which is lossless."""
     try:
         with Image.open(src) as im:
             fmt = im.format
