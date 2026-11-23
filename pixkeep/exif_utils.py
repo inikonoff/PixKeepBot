@@ -41,13 +41,9 @@ def strip_exif(input_path: str, output_path: str) -> None:
     """
     Strip ALL metadata (EXIF/IPTC/XMP) from input_path -> output_path.
     `exiftool -all=` removes only metadata; image pixel data is not
-    recompressed or altered. The Orientation tag alone is copied back: it
-    holds no personal data, and without it a portrait shot that was too big
-    to rotate in memory (see photo_fix.normalize_orientation) would lie on
-    its side. Photos rotated upright have no such tag, so nothing is copied.
+    recompressed or altered.
     """
     subprocess.run(
-        ["exiftool", "-all=", "-tagsfromfile", "@", "-Orientation",
-         "-o", output_path, input_path],
+        ["exiftool", "-all=", "-o", output_path, input_path],
         check=True, capture_output=True,
     )

@@ -32,7 +32,7 @@ from pixkeep.drive_utils import (
 from pixkeep.oauth import TokenRevokedError, build_auth_url
 from pixkeep.runtime import LOCAL_TZ, bot, heartbeat
 
-UPLOAD_CONCURRENCY = 2   # 512 MB host: each in-flight file costs its size in RAM
+UPLOAD_CONCURRENCY = 4
 
 
 def md5_file(path: str) -> str:

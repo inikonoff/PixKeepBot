@@ -5,8 +5,6 @@ API docs: https://developers.google.com/workspace/drive/api/reference/rest/v3
 Auth header format: `Authorization: Bearer <token>`.
 """
 import asyncio
-import contextlib
-import io
 import json
 import logging
 import random
@@ -43,8 +41,7 @@ class RetrySession(aiohttp.ClientSession):
 
     async def _request(self, method, str_or_url, **kwargs):
         data = kwargs.get("data")
-        retryable = not isinstance(data, (aiohttp.FormData, aiohttp.StreamReader,
-                                          aiohttp.MultipartWriter, io.IOBase)) \
+        retryable = not isinstance(data, (aiohttp.FormData, aiohttp.StreamReader)) \
             and not hasattr(data, "__aiter__")
         attempts = MAX_ATTEMPTS if retryable else 1
         for attempt in range(attempts):
@@ -141,55 +138,42 @@ async def ensure_folder(session: aiohttp.ClientSession, token: str,
         return created["id"]
 
 
-async def _send_streamed(make_request, attempts: int = MAX_ATTEMPTS) -> aiohttp.ClientResponse | None:
-    """Runs make_request() (an async context manager that sends a body read
-    from a file) with retries on transient failures. The body is rebuilt on
-    every attempt because a file/stream body can only be sent once."""
-    for attempt in range(attempts):
-        last = attempt == attempts - 1
+async def upload_file(session: aiohttp.ClientSession, token: str,
+                      local_path: str, folder_id: str, name: str,
+                      content_type: str = "application/octet-stream") -> str:
+    """Multipart upload of a single (modest-size) file into folder_id.
+    Always creates a NEW file, even if one with this name already exists
+    in folder_id — see find_file_in_folder/replace_file_content below for
+    the "don't duplicate" alternative (the replace_duplicates setting)."""
+    metadata = {"name": name, "parents": [folder_id]}
+    with open(local_path, "rb") as f:
+        file_bytes = f.read()
+
+    for attempt in range(MAX_ATTEMPTS):
+        last = attempt == MAX_ATTEMPTS - 1
+        form = aiohttp.FormData()
+        form.add_field(
+            "metadata", json.dumps(metadata),
+            content_type="application/json; charset=UTF-8",
+        )
+        form.add_field("file", file_bytes, content_type=content_type)
         try:
-            async with make_request() as resp:
+            async with session.post(
+                f"{UPLOAD_API}/files",
+                params={"uploadType": "multipart", "fields": "id"},
+                data=form, headers=_headers(token),
+            ) as resp:
                 if resp.status in RETRY_STATUSES and not last:
                     wait = _delay(attempt, resp.headers.get("Retry-After"))
                 else:
                     await _check(resp, ok=(200, 201))
-                    return await resp.json()
+                    return (await resp.json())["id"]
         except (aiohttp.ClientConnectionError, asyncio.TimeoutError):
             if last:
                 raise
             wait = _delay(attempt, None)
         logging.warning("Drive upload retry %d in %.1fs", attempt + 1, wait)
         await asyncio.sleep(wait)
-
-
-async def upload_file(session: aiohttp.ClientSession, token: str,
-                      local_path: str, folder_id: str, name: str,
-                      content_type: str = "application/octet-stream") -> str:
-    """Multipart upload of a single file into folder_id. The file is STREAMED
-    from disk, never read into memory (a 20 MB photo would otherwise cost
-    20 MB of RAM per file in flight — fatal on a 512 MB host).
-    Always creates a NEW file, even if one with this name already exists
-    in folder_id — see find_file_in_folder/replace_file_content below for
-    the "don't duplicate" alternative (the replace_duplicates setting)."""
-    metadata = {"name": name, "parents": [folder_id]}
-
-    @contextlib.asynccontextmanager
-    async def request():
-        with open(local_path, "rb") as f:
-            body = aiohttp.MultipartWriter("related")
-            metadata_part = body.append_json(metadata)
-            file_part = body.append(f, {"Content-Type": content_type})
-            # Keep Content-Length on the HTTP request, not its MIME parts.
-            for part in (metadata_part, file_part):
-                part.headers.pop(aiohttp.hdrs.CONTENT_LENGTH, None)
-            async with session.post(
-                f"{UPLOAD_API}/files",
-                params={"uploadType": "multipart", "fields": "id"},
-                data=body, headers=_headers(token),
-            ) as resp:
-                yield resp
-
-    return (await _send_streamed(request))["id"]
 
 
 async def find_file_in_folder(session: aiohttp.ClientSession, token: str,
@@ -219,18 +203,14 @@ async def replace_file_content(session: aiohttp.ClientSession, token: str,
                                content_type: str = "application/octet-stream") -> None:
     """Overwrites an existing file's bytes in place — same file id, same
     share link, no duplicate. Used instead of upload_file when
-    find_file_in_folder found a same-named file already there. Streamed
-    from disk like upload_file."""
-    @contextlib.asynccontextmanager
-    async def request():
-        with open(local_path, "rb") as f:
-            async with session.patch(
-                f"{UPLOAD_API}/files/{file_id}", params={"uploadType": "media"},
-                data=f, headers={**_headers(token), "Content-Type": content_type},
-            ) as resp:
-                yield resp
-
-    await _send_streamed(request)
+    find_file_in_folder found a same-named file already there."""
+    with open(local_path, "rb") as f:
+        file_bytes = f.read()
+    async with session.patch(
+        f"{UPLOAD_API}/files/{file_id}", params={"uploadType": "media"},
+        data=file_bytes, headers={**_headers(token), "Content-Type": content_type},
+    ) as resp:
+        await _check(resp, ok=(200,))
 
 
 async def publish_and_get_url(session: aiohttp.ClientSession, token: str,

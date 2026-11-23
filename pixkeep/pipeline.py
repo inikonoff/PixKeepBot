@@ -27,7 +27,7 @@ from pixkeep.photo_fix import fix_photo, normalize_orientation
 from pixkeep.runtime import bot
 
 DOWNLOAD_CONCURRENCY = 5
-EXIF_CONCURRENCY = 2   # every exiftool is a ~40 MB perl process
+EXIF_CONCURRENCY = 4
 
 
 class DownloadSkipped(Exception):
