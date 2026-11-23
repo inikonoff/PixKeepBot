@@ -177,8 +177,11 @@ async def upload_file(session: aiohttp.ClientSession, token: str,
     async def request():
         with open(local_path, "rb") as f:
             body = aiohttp.MultipartWriter("related")
-            body.append_json(metadata)
-            body.append(f, {"Content-Type": content_type})
+            metadata_part = body.append_json(metadata)
+            file_part = body.append(f, {"Content-Type": content_type})
+            # Keep Content-Length on the HTTP request, not its MIME parts.
+            for part in (metadata_part, file_part):
+                part.headers.pop(aiohttp.hdrs.CONTENT_LENGTH, None)
             async with session.post(
                 f"{UPLOAD_API}/files",
                 params={"uploadType": "multipart", "fields": "id"},
