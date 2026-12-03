@@ -8,7 +8,7 @@ import shutil
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
+from aiogram.types import CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
 
 from pixkeep import db, texts
 from pixkeep.config import config
@@ -125,7 +125,8 @@ async def enqueue(telegram_id: int, chat_id: int, refs: list[MediaRef], folder_n
     if not state.get("paused") and (not state.get("next_tick_at") or not state.get("flush")):
         await _schedule(telegram_id, chat_id, upload_time, settings["deferred_random_window"])
     await bot.send_message(chat_id, texts.queue_added(len(refs), folder_name, link), parse_mode="HTML",
-                           link_preview_options=LinkPreviewOptions(is_disabled=True))
+                           link_preview_options=LinkPreviewOptions(is_disabled=True),
+                           reply_markup=_copy_folder_links([(folder_name, link)]))
     await refresh_status(telegram_id, chat_id, resend=True)
 
 
@@ -327,14 +328,26 @@ async def _pause(telegram_id: int, chat_id: int, text: str, reconnect: bool = Fa
     await refresh_status(telegram_id, chat_id)
 
 
+def _copy_folder_links(folders: list[tuple[str, str]]) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text="📋 Копировать ссылку" if len(folders) == 1 else f"📋 Копировать: {name[:40]}",
+            copy_text=CopyTextButton(text=link),
+        )]
+        for name, link in folders
+    ])
+
+
 async def _finish(telegram_id: int, state: dict) -> None:
     chat_id = state["chat_id"]
     with contextlib.suppress(Exception):
         if state.get("status_message_id"):
             await bot.delete_message(chat_id, state["status_message_id"])
-    if state.get("summary"):
-        await bot.send_message(chat_id, texts.queue_summary(state["summary"]), parse_mode="HTML",
-                               link_preview_options=LinkPreviewOptions(is_disabled=True))
+    if summary := state.get("summary"):
+        folders = {entry["folder_id"]: (entry["folder_name"], entry["link"]) for entry in summary}
+        await bot.send_message(chat_id, texts.queue_summary(summary), parse_mode="HTML",
+                               link_preview_options=LinkPreviewOptions(is_disabled=True),
+                               reply_markup=_copy_folder_links(list(folders.values())))
     await db.clear_queue_state(telegram_id)
 
 

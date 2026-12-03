@@ -109,10 +109,12 @@ class Store:
 class Bot:
     def __init__(self):
         self.sent, self.deleted, self.edits, self.n = [], [], [], 100
+        self.markups = []
 
     async def send_message(self, chat_id, text, **kw):
         self.n += 1
         self.sent.append(text)
+        self.markups.append(kw.get("reply_markup"))
         return type("M", (), {"message_id": self.n})()
 
     async def edit_message_text(self, text, **kw):
@@ -194,7 +196,8 @@ def test_links_are_sent_before_all_batches_upload_together(world):
         await scheduler.enqueue(1, 1, _refs(1, 3), "Trip")
         await scheduler.enqueue(1, 1, _refs(10, 2), None)     # auto date folder
         assert uploads == []
-        assert any("https://drive.google.com/drive/folders/FTrip" in t for t in bot.sent)
+        confirmed = next(i for i, text in enumerate(bot.sent) if "https://drive.google.com/drive/folders/FTrip" in text)
+        assert bot.markups[confirmed].inline_keyboard[0][0].copy_text.text == "https://drive.google.com/drive/folders/FTrip"
         assert any("https://drive.google.com/drive/folders/F27.10.26" in t for t in bot.sent)
         assert [row["folder_id"] for row in store.queue] == ["FTrip", "F27.10.26"]
         store.active = 2
@@ -206,6 +209,10 @@ def test_links_are_sent_before_all_batches_upload_together(world):
     summary = bot.sent[-1]
     assert "Очередь загружена" in summary and "2 пачки, 5 файлов" in summary
     assert "Trip" in summary and "27.10.26" in summary and "drive.google.com/…/" in summary
+    assert [(row[0].text, row[0].copy_text.text) for row in bot.markups[-1].inline_keyboard] == [
+        ("📋 Копировать: Trip", "https://drive.google.com/drive/folders/FTrip"),
+        ("📋 Копировать: 27.10.26", "https://drive.google.com/drive/folders/F27.10.26"),
+    ]
     assert any("Очередь загрузки" in t for t in bot.sent[:-1])     # status message
 
 
@@ -385,3 +392,16 @@ def test_window_toggle_replans_once_and_restart_keeps_that_time(world, monkeypat
 
     asyncio.run(go())
     assert uploads == [("Trip", ["1.jpg", "2.jpg"]), ("Trip", ["3.jpg", "4.jpg"])]
+
+
+
+def test_queue_summary_has_one_copy_button_for_repeated_folder(world):
+    _, bot, _, _ = world
+    link = "https://drive.google.com/drive/folders/same"
+    batch = {"folder_id": "same", "folder_name": "Trip", "link": link,
+             "uploaded": 2, "duplicates": 0, "unclean": 0}
+    asyncio.run(scheduler._finish(1, {"chat_id": 1, "summary": [batch, batch]}))
+
+    (row,) = bot.markups[-1].inline_keyboard
+    assert row[0].text == "📋 Копировать ссылку"
+    assert row[0].copy_text.text == link
