@@ -81,6 +81,9 @@ async def _process(messages: list[Message], state: FSMContext, chat_id: int):
     settings = await db.get_settings(telegram_id)
     refs = [r for r in (MediaRef.from_message(m) for m in messages) if r]
     if settings["deferred"] and db.deferred_available:
+        if not scheduler.parse_hhmm(settings["deferred_deadline"]):
+            await bot.send_message(chat_id, "Укажи время отложенной загрузки в /settings, затем пришли файлы снова.")
+            return
         await _process_deferred(refs, settings, state, chat_id, telegram_id)
         return
     work_dir = os.path.join(config.TEMP_DIR, str(chat_id), uuid.uuid4().hex)
@@ -107,9 +110,7 @@ async def _process(messages: list[Message], state: FSMContext, chat_id: int):
 
 async def _process_deferred(refs: list[MediaRef], settings: dict, state: FSMContext,
                             chat_id: int, telegram_id: int) -> None:
-    """Scheduled mode: nothing is downloaded now — the batch's receipts go to
-    the queue (scheduler.py). Files over the Bot API limit are refused right
-    away so their messages don't wait for nothing."""
+    """Queue Telegram receipts and reject files over the Bot API limit."""
     ok = [r for r in refs if not (r.size and r.size > BOT_API_DOWNLOAD_LIMIT)]
     rejected = [(r.name, "больше 20 МБ — лимит Telegram для ботов") for r in refs if r not in ok]
     if not ok:

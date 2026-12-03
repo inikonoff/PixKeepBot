@@ -24,6 +24,7 @@ from pixkeep.drive_utils import (
     ensure_folder,
     find_file_in_folder,
     folder_alive,
+    folder_url,
     list_folder_md5,
     publish_and_get_url,
     replace_file_content,
@@ -65,9 +66,27 @@ def plan_uploads(names: list[str], hashes: list[str], known: dict[str, str],
     return plan
 
 
+class DestinationMissing(Exception):
+    """The scheduled destination no longer exists or is in the trash."""
+
+
+async def _ensure_destination(drive: DriveClient, account: dict, folder_name: str) -> str:
+    parent_id = account.get("parent_folder_id")
+    if parent_id and not await drive.call(lambda s, t: folder_alive(s, t, parent_id)):
+        raise ParentFolderMissing(account.get("parent_folder_name") or parent_id)
+    return await drive.call(lambda s, t: ensure_folder(s, t, folder_name, parent_id))
+
+
+async def share_destination(account: dict, folder_name: str) -> tuple[str, str]:
+    async with DriveClient(account) as drive:
+        folder_id = await _ensure_destination(drive, account, folder_name)
+        link = await drive.call(lambda s, t: publish_and_get_url(s, t, folder_id))
+    return folder_id, link
+
+
 async def upload_all(account: dict, items: list[dict], folder_name: str,
                      replace_duplicates: bool = False,
-                     on_progress=None) -> tuple[list[dict], str, str]:
+                     on_progress=None, *, target_id: str | None = None) -> tuple[list[dict], str, str]:
     """Upload every item into the folder, concurrently (UPLOAD_CONCURRENCY),
     continuing past individual failures. Returns (results, link, folder_id).
 
@@ -83,10 +102,12 @@ async def upload_all(account: dict, items: list[dict], folder_name: str,
     results: list[dict | None] = [None] * len(items)
 
     async with DriveClient(account) as drive:
-        parent_id = account.get("parent_folder_id")
-        if parent_id and not await drive.call(lambda s, t: folder_alive(s, t, parent_id)):
-            raise ParentFolderMissing(account.get("parent_folder_name") or parent_id)
-        folder_id = await drive.call(lambda s, t: ensure_folder(s, t, folder_name, parent_id))
+        if target_id:
+            if not await drive.call(lambda s, t: folder_alive(s, t, target_id)):
+                raise DestinationMissing(folder_name)
+            folder_id = target_id
+        else:
+            folder_id = await _ensure_destination(drive, account, folder_name)
 
         try:
             known, names_in_folder = await drive.call(lambda s, t: list_folder_md5(s, t, folder_id))
@@ -134,7 +155,8 @@ async def upload_all(account: dict, items: list[dict], folder_name: str,
                     await on_progress(done, total)
 
         await asyncio.gather(*[_upload_one(i) for i in to_upload])
-        link = await drive.call(lambda s, t: publish_and_get_url(s, t, folder_id))
+        link = (folder_url(folder_id) if target_id else
+                await drive.call(lambda s, t: publish_and_get_url(s, t, folder_id)))
     return results, link, folder_id
 
 
@@ -204,13 +226,13 @@ class Outcome:
 
 
 async def upload_and_record(account: dict, telegram_id: int, items: list[dict], folder_name: str,
-                            work_dir: str | None, on_progress=None) -> Outcome:
+                            work_dir: str | None, on_progress=None, *, target_id: str | None = None) -> Outcome:
     """Shared by the immediate and the scheduled flow: upload, put the optional
     txt list next to the files, record the upload in «Мои загрузки».
     Raises TokenRevokedError / other errors of the upload itself."""
     user_settings = await db.get_settings(telegram_id)
     results, link, folder_id = await upload_all(
-        account, items, folder_name, user_settings["replace_duplicates"], on_progress)
+        account, items, folder_name, user_settings["replace_duplicates"], on_progress, target_id=target_id)
     out = Outcome(results=results, link=link, folder_id=folder_id,
                   folder_name=folder_name.strip(), email=account["email"])
 

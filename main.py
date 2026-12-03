@@ -62,7 +62,7 @@ BOT_COMMANDS = [
 
 
 async def _check_schema() -> None:
-    """Some features need SQL from migrations/ (002: scheduled upload, 003:
+    """Some features need SQL from migrations/ (002 and 004: scheduled upload, 003:
     parent folder). Without it the bot still runs, those features are just
     unavailable, and the admins are told which file to run."""
     try:
@@ -75,7 +75,7 @@ async def _check_schema() -> None:
     logging.warning("schema incomplete, some features disabled: %s", problems)
     missing = []
     if not db.deferred_available:
-        missing.append("• загрузка по расписанию — migrations/002_deferred_upload.sql")
+        missing.append("• загрузка по расписанию — migrations/002_deferred_upload.sql и migrations/004_deferred_target.sql")
     if not db.parent_available:
         missing.append("• родительская папка — migrations/003_parent_folder.sql")
     text = ("⚠️ В базе не хватает таблиц или колонок, поэтому выключено:\n" + "\n".join(missing)

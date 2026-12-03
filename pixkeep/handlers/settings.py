@@ -11,11 +11,10 @@ from aiogram.types import (
     Message,
 )
 
-from pixkeep import db, texts
+from pixkeep import db, scheduler, texts
 from pixkeep.drive import with_drive
 from pixkeep.drive_utils import ensure_folder, get_file_meta, list_folders
 from pixkeep.runtime import Flow
-from pixkeep.scheduler import DEADLINE_PRESETS, INTERVAL_PRESETS, parse_hhmm
 
 router = Router(name="settings")
 
@@ -74,43 +73,31 @@ SETTINGS_TEXT = ("⚙️ Настройки загрузки — применя�
                  "автоматически, спрашивать не буду:")
 
 
-def _deadline_label(s: dict) -> str:
-    return f"до {s['deferred_deadline']}" if s["deferred_deadline"] else "без срока"
-
-
 def _deferred_label(s: dict) -> str:
     if not db.deferred_available:
-        return "🕒 Загрузка по расписанию — нужна миграция БД"
+        return "🕒 Отложенная загрузка — нужна миграция БД"
     if not s["deferred"]:
         return "🕒 Загрузка: сразу"
-    return f"🕒 По расписанию: {s['deferred_min']}–{s['deferred_max']} мин, {_deadline_label(s)}"
+    if not scheduler.parse_hhmm(s["deferred_deadline"]):
+        return "🕒 Отложенная загрузка: укажи время"
+    return f"🕒 Отложенная загрузка: в {s['deferred_deadline']}"
 
 
 DEFERRED_TEXT = (
-    "🕒 <b>Загрузка по расписанию</b>\n\n"
-    "Присланные пачки ждут в чате и уходят на Диск по одной, целиком, через "
-    "случайные промежутки в выбранном диапазоне. Пока пачка ждёт, бот её не "
-    "скачивает — ресурсов почти не тратится.\n\n"
-    "К крайнему сроку загружу всё, что останется. Под статусом очереди есть "
-    "кнопка «⏩ Загрузить всё сейчас»."
+    "🕒 <b>Отложенная загрузка</b>\n\n"
+    "Папку на Google Диске подготовлю сразу и пришлю ссылку. "
+    "Все файлы из очереди начну загружать в указанное время по Минску. "
+    "Если сегодня это время уже прошло, загрузка начнётся завтра. "
+    "Изменение времени перенесёт и ожидающие файлы."
 )
 
 
 def _deferred_keyboard(s: dict) -> InlineKeyboardMarkup:
+    upload_time = s["deferred_deadline"] if scheduler.parse_hhmm(s["deferred_deadline"]) else None
     mark = "✅" if s["deferred"] else "⬜"
-    cur_int = (s["deferred_min"], s["deferred_max"])
-    ints = [InlineKeyboardButton(text=("✓ " if (lo, hi) == cur_int else "") + f"{lo}–{hi} мин",
-                                 callback_data=f"dfr:i:{lo}:{hi}") for lo, hi in INTERVAL_PRESETS]
-    cur_dl = s["deferred_deadline"]
-    dls = [InlineKeyboardButton(text=("✓ " if not cur_dl else "") + "без срока", callback_data="dfr:d:none")]
-    dls += [InlineKeyboardButton(text=("✓ " if d == cur_dl else "") + d, callback_data=f"dfr:d:{d.replace(':', '')}")
-            for d in DEADLINE_PRESETS]
-    custom = cur_dl and cur_dl not in DEADLINE_PRESETS
     return InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text=f"{mark} Загружать по расписанию", callback_data="dfr:t")],
-        ints,
-        dls,
-        [InlineKeyboardButton(text=(f"✓ свой срок: {cur_dl}" if custom else "✏️ Свой срок…"),
+        [InlineKeyboardButton(text=f"{mark} Отложенная загрузка", callback_data="dfr:t")],
+        [InlineKeyboardButton(text=f"✏️ Время: {upload_time}" if upload_time else "✏️ Указать время",
                               callback_data="dfr:dc")],
         [InlineKeyboardButton(text="⬅️ Назад", callback_data="dfr:back")],
     ])
@@ -162,50 +149,51 @@ async def on_cycle_photo_fix(cq: CallbackQuery):
 @router.callback_query(F.data.startswith("dfr"))
 async def on_deferred(cq: CallbackQuery, state: FSMContext):
     if not db.deferred_available:
-        await cq.answer("Сначала выполни в Supabase SQL из migrations/002_deferred_upload.sql "
-                        "и перезапусти бота.", show_alert=True)
+        await cq.answer("Выполни миграции 002_deferred_upload.sql и 004_deferred_target.sql "
+                        "в Supabase и перезапусти бота.", show_alert=True)
         return
     uid = cq.from_user.id
-    parts = cq.data.split(":")
-    if parts == ["dfr", "back"]:
-        s = await db.get_settings(uid)
+    s = await db.get_settings(uid)
+    action = cq.data
+    if action == "dfr:back":
         await cq.message.edit_text(SETTINGS_TEXT, reply_markup=await _settings_markup(uid, s))
         await cq.answer()
         return
-    if parts == ["dfr", "dc"]:
+    needs_time = action == "dfr:t" and not s["deferred"] and not scheduler.parse_hhmm(s["deferred_deadline"])
+    if action == "dfr:dc" or needs_time:
         cur = await state.get_state()
         if cur != Flow.waiting_deadline.state:
             await state.update_data(deadline_prev_state=cur)
+        await state.update_data(enable_deferred=needs_time)
         await state.set_state(Flow.waiting_deadline)
-        await cq.message.answer("✏️ Пришли крайний срок в формате ЧЧ:ММ, например 13:30.")
+        await cq.message.answer("✏️ Пришли время загрузки по Минску в формате ЧЧ:ММ, например 16:35.")
         await cq.answer()
         return
-    if parts == ["dfr", "t"]:
-        s = await db.get_settings(uid)
-        await db.set_setting(uid, "deferred", not s["deferred"])
-    elif len(parts) == 4 and parts[1] == "i":
-        lo, hi = int(parts[2]), int(parts[3])
-        await db.set_setting(uid, "deferred_min", lo)
-        await db.set_setting(uid, "deferred_max", hi)
-    elif len(parts) == 3 and parts[1] == "d":
-        await db.set_setting(uid, "deferred_deadline", "" if parts[2] == "none" else f"{parts[2][:2]}:{parts[2][2:]}")
-    s = await db.get_settings(uid)
+    if action == "dfr:t":
+        s["deferred"] = not s["deferred"]
+        await db.set_setting(uid, "deferred", s["deferred"])
+    elif action != "dfr":
+        await cq.answer("Открой актуальное меню через /settings.", show_alert=True)
+        return
     await cq.message.edit_text(DEFERRED_TEXT, parse_mode="HTML", reply_markup=_deferred_keyboard(s))
-    await cq.answer("Обновлено" if len(parts) > 1 else None)
+    await cq.answer("Обновлено" if action == "dfr:t" else None)
 
 
 @router.message(Flow.waiting_deadline, F.text, ~F.text.startswith("/"))
 async def on_deadline_text(message: Message, state: FSMContext):
-    hm = parse_hhmm(message.text)
+    hm = scheduler.parse_hhmm(message.text)
     if not hm:
-        await message.answer("Не понял время. Пришли в формате ЧЧ:ММ, например 13:30.")
+        await message.answer("Не понял время. Пришли в формате ЧЧ:ММ, например 16:35.")
         return
     data = await state.get_data()
-    await state.set_state(data.get("deadline_prev_state"))
+    uid = message.from_user.id
     value = f"{hm[0]:02d}:{hm[1]:02d}"
-    await db.set_setting(message.from_user.id, "deferred_deadline", value)
-    s = await db.get_settings(message.from_user.id)
-    await message.answer(f"🕒 Крайний срок: {value}.\n\n" + DEFERRED_TEXT, parse_mode="HTML",
+    await scheduler.set_upload_time(uid, message.chat.id, value)
+    if data.get("enable_deferred"):
+        await db.set_setting(uid, "deferred", True)
+    await state.set_state(data.get("deadline_prev_state"))
+    s = await db.get_settings(uid)
+    await message.answer(f"🕒 Время загрузки — {value}.\n\n" + DEFERRED_TEXT, parse_mode="HTML",
                          reply_markup=_deferred_keyboard(s))
 
 

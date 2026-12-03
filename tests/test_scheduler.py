@@ -1,8 +1,7 @@
 """Scheduled upload: planning math and the whole queue lifecycle with an
 in-memory database, a fake bot and a fake pipeline/upload (no network)."""
 import asyncio
-import random
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import pytest
 
@@ -21,31 +20,12 @@ def _local(h, m):
     return datetime(2026, 10, 29, h, m, tzinfo=LOCAL_TZ).astimezone(timezone.utc)
 
 
-def test_pause_is_random_within_range():
-    now = _local(9, 0)
-    rnd = random.Random(1)
-    pauses = [(scheduler.plan_next(now, 10, 15, None, rnd)[0] - now).total_seconds() for _ in range(200)]
-    assert all(600 <= p <= 900 for p in pauses)
-    assert len({round(p) for p in pauses}) > 100       # not a fixed step
+def test_upload_starts_at_the_selected_local_time():
+    assert scheduler.plan_next(_local(9, 0), "16:35") == _local(16, 35)
 
 
-def test_deadline_caps_the_last_tick():
-    when, flush = scheduler.plan_next(_local(13, 55), 10, 15, "14:00", random.Random(1))
-    assert (when, flush) == (_local(14, 0), True)
-    when, flush = scheduler.plan_next(_local(13, 0), 10, 15, "14:00", random.Random(1))
-    assert not flush and when < _local(14, 0)
-
-
-def test_deadline_already_passed_does_not_apply():
-    now = _local(15, 0)
-    when, flush = scheduler.plan_next(now, 10, 15, "14:00", random.Random(1))
-    assert not flush and when > now
-
-
-def test_deadline_ahead():
-    assert scheduler._deadline_ahead("14:00", _local(13, 0))
-    assert not scheduler._deadline_ahead("14:00", _local(14, 30))
-    assert not scheduler._deadline_ahead("", _local(9, 0))
+def test_past_upload_time_moves_to_tomorrow():
+    assert scheduler.plan_next(_local(18, 0), "16:35") == _local(16, 35) + timedelta(days=1)
 
 
 def test_parse_hhmm():
@@ -58,11 +38,14 @@ def test_parse_hhmm():
 class Store:
     def __init__(self):
         self.queue, self.state, self.n = [], {}, 0
+        self.active = 1
+        self.settings = {**db.DEFAULT_SETTINGS, "deferred": True, "deferred_deadline": "16:35"}
 
-    async def queue_add(self, tid, chat_id, folder, files, attempts=0):
+    async def queue_add(self, tid, chat_id, folder, files, attempts=0, *, account_email=None, folder_id=None):
         self.n += 1
         self.queue.append({"id": self.n, "telegram_id": tid, "chat_id": chat_id,
-                           "folder_name": folder, "files": files, "attempts": attempts})
+                           "folder_name": folder, "files": files, "attempts": attempts,
+                           "account_email": account_email, "folder_id": folder_id})
         return self.n
 
     async def queue_list(self, tid):
@@ -91,10 +74,17 @@ class Store:
         self.state.pop(tid, None)
 
     async def get_settings(self, tid):
-        return {**db.DEFAULT_SETTINGS, "deferred": True}
+        return self.settings.copy()
+
+    async def set_setting(self, tid, field, value):
+        self.settings[field] = value
 
     async def get_active_account(self, tid):
-        return {"id": 1, "email": "me@x.y", "access_token": "t", "refresh_token": "r"}
+        return await self.get_account_by_email(tid, f"user{self.active}@x.y")
+
+    async def get_account_by_email(self, tid, email):
+        account_id = 1 if email == "user1@x.y" else 2
+        return {"id": account_id, "email": email, "access_token": "t", "refresh_token": "r"}
 
 
 class Bot:
@@ -118,20 +108,27 @@ def world(monkeypatch):
     store, bot = Store(), Bot()
     for name in ("queue_add", "queue_list", "queue_update", "queue_delete", "queue_users",
                  "get_queue_state", "set_queue_state", "clear_queue_state", "get_settings",
-                 "get_active_account"):
+                 "get_active_account", "get_account_by_email", "set_setting"):
         monkeypatch.setattr(db, name, getattr(store, name))
     monkeypatch.setattr(scheduler, "bot", bot)
     monkeypatch.setattr(scheduler, "plan_next",
-                        lambda now, lo, hi, dl, rnd=None: (now + timedelta(seconds=0.05), False))
+                        lambda now, value: now + timedelta(seconds=0.05))
     uploads = []
     fail = {"names": set(), "revoked": False}
 
     async def prepare(refs, settings, work_dir):
         items = [{"message_id": r.message_id, "orig_name": r.name, "upload_name": r.name,
                   "upload_path": "/dev/null", "path": "/dev/null"} for r in refs]
-        return PreparedBatch(items=items)
+        exif_dates = [date(2026, 10, 27)] if refs[0].message_id == 10 else []
+        return PreparedBatch(items=items, exif_dates=exif_dates)
 
-    async def upload(account, tid, items, folder, work_dir, on_progress=None):
+    async def share_destination(account, folder):
+        folder_id = f"F{folder}"
+        return folder_id, f"https://drive.google.com/drive/folders/{folder_id}"
+
+    async def upload(account, tid, items, folder, work_dir, *, target_id=None):
+        if target_id:
+            assert target_id == f"F{folder}" and account["id"] == 1
         if fail["revoked"]:
             raise TokenRevokedError("revoked")
         if fail.get("parent"):
@@ -149,6 +146,7 @@ def world(monkeypatch):
     async def account_quota(account, fresh=False):
         return quota["value"]
 
+    monkeypatch.setattr(scheduler, "share_destination", share_destination)
     monkeypatch.setattr(scheduler, "account_quota", account_quota)
     fail["quota"] = quota
     monkeypatch.setattr(scheduler, "prepare_batch", prepare)
@@ -170,24 +168,29 @@ async def _drain(tid=1, timeout=3.0):
         await asyncio.wait_for(task, timeout)
 
 
-def test_one_whole_batch_per_tick_then_summary(world):
+def test_links_are_sent_before_all_batches_upload_together(world):
     store, bot, uploads, _ = world
 
     async def go():
         await scheduler.enqueue(1, 1, _refs(1, 3), "Trip")
         await scheduler.enqueue(1, 1, _refs(10, 2), None)     # auto date folder
+        assert uploads == []
+        assert any("https://drive.google.com/drive/folders/FTrip" in t for t in bot.sent)
+        assert any("https://drive.google.com/drive/folders/F27.10.26" in t for t in bot.sent)
+        assert [row["folder_id"] for row in store.queue] == ["FTrip", "F27.10.26"]
+        store.active = 2
         await _drain()
 
     asyncio.run(go())
-    assert uploads == [("Trip", ["1.jpg", "2.jpg", "3.jpg"]), ("29.10.26", ["10.jpg", "11.jpg"])]
+    assert uploads == [("Trip", ["1.jpg", "2.jpg", "3.jpg"]), ("27.10.26", ["10.jpg", "11.jpg"])]
     assert store.queue == [] and 1 not in store.state
     summary = bot.sent[-1]
     assert "Очередь загружена" in summary and "2 пачки, 5 файлов" in summary
-    assert "Trip" in summary and "29.10.26" in summary and "drive.google.com/…/" in summary
+    assert "Trip" in summary and "27.10.26" in summary and "drive.google.com/…/" in summary
     assert any("Очередь загрузки" in t for t in bot.sent[:-1])     # status message
 
 
-def test_failed_files_retry_first_then_are_dropped(world):
+def test_failed_files_retry_after_first_pass_then_are_dropped(world):
     store, bot, uploads, fail = world
     fail["names"] = {"2.jpg"}
 
@@ -197,8 +200,8 @@ def test_failed_files_retry_first_then_are_dropped(world):
         await _drain()
 
     asyncio.run(go())
-    # 2.jpg is retried before batch B, three attempts in total, then dropped
-    assert uploads == [("A", ["1.jpg", "2.jpg"]), ("A", ["2.jpg"]), ("A", ["2.jpg"]), ("B", ["5.jpg"])]
+    # Each batch gets its first attempt before failed files are retried.
+    assert uploads == [("A", ["1.jpg", "2.jpg"]), ("B", ["5.jpg"]), ("A", ["2.jpg"]), ("A", ["2.jpg"])]
     assert any("Не загрузилось после трёх попыток" in t and "2.jpg" in t for t in bot.sent)
     assert store.queue == []
 
@@ -206,7 +209,7 @@ def test_failed_files_retry_first_then_are_dropped(world):
 def test_flush_now_uploads_everything_in_one_go(world, monkeypatch):
     store, bot, uploads, _ = world
     monkeypatch.setattr(scheduler, "plan_next",
-                        lambda now, lo, hi, dl, rnd=None: (now + timedelta(hours=1), False))
+                        lambda now, value: now + timedelta(hours=1))
 
     async def go():
         for i in range(3):
@@ -244,7 +247,7 @@ def test_restart_resumes_stored_queue(world):
     async def go():
         await store.queue_add(1, 1, "Old", [r.to_dict() for r in _refs(1, 2)])
         past = (datetime.now(timezone.utc) - timedelta(minutes=5)).isoformat()
-        await store.set_queue_state(1, 1, next_tick_at=past)
+        await store.set_queue_state(1, 1, next_tick_at=past, flush=True)
         await scheduler.resume_all()
         await _drain()
 
@@ -276,3 +279,38 @@ def test_missing_parent_folder_pauses_the_queue(world):
     asyncio.run(go())
     assert store.state[1]["paused"] and len(store.queue) == 1 and store.queue[0]["attempts"] == 0
     assert any("«Photos» не найдена" in t for t in bot.sent)
+
+
+
+def test_editing_time_reschedules_a_waiting_queue(world, monkeypatch):
+    store, _, uploads, _ = world
+    monkeypatch.setattr(scheduler, "plan_next",
+                        lambda now, value: now + timedelta(hours=1 if value == "16:35" else 2))
+
+    async def go():
+        await scheduler.enqueue(1, 1, _refs(1, 1), "T")
+        before = scheduler._utc(store.state[1]["next_tick_at"])
+        await scheduler.set_upload_time(1, 1, "17:35")
+        after = scheduler._utc(store.state[1]["next_tick_at"])
+        assert after - before >= timedelta(hours=1)
+        assert uploads == []
+        await scheduler.flush_now(1, 1)
+        await _drain()
+
+    asyncio.run(go())
+    assert uploads == [("T", ["1.jpg"])]
+
+
+def test_legacy_random_tick_moves_to_selected_time(world):
+    store, _, uploads, _ = world
+
+    async def go():
+        await store.queue_add(1, 1, "Old", [r.to_dict() for r in _refs(1, 1)])
+        await store.set_queue_state(1, 1, next_tick_at=_local(9, 0).isoformat())
+        await scheduler.resume_all()
+        await asyncio.sleep(0.01)
+        assert uploads == [] and store.state[1]["flush"]
+        await _drain()
+
+    asyncio.run(go())
+    assert uploads == [("Old", ["1.jpg"])]

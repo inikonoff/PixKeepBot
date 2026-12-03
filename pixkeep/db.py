@@ -40,17 +40,12 @@ DEFAULT_SETTINGS = {
     "replace_duplicates": False,
     "photo_fix": "off",        # off | auto | always   (v5.17)
     "upload_list": False,      # put a txt list of files into the folder (v5.17)
-    # v5.30, migrations/002_deferred_upload.sql
-    "deferred": False,         # upload on a random schedule instead of right away
-    "deferred_min": 10,        # minutes between scheduled uploads: from..
-    "deferred_max": 15,        # ..to
-    "deferred_deadline": "14:00",   # "HH:MM" by which everything is uploaded; "" = none
+    "deferred": False,
+    "deferred_deadline": "",  # local upload time, HH:MM
 }
-DEFERRED_KEYS = ("deferred", "deferred_min", "deferred_max", "deferred_deadline")
+DEFERRED_KEYS = ("deferred", "deferred_deadline")
 
-# False until check_schema() confirms migration 002 was run. Without it the
-# deferred columns are not selected (defaults apply) and the mode is hidden,
-# so deploying before the migration doesn't break ordinary uploads.
+# Enabled after startup confirms migrations 002 and 004.
 deferred_available = False
 # Same for migrations/003_parent_folder.sql (parent folder columns).
 parent_available = False
@@ -79,7 +74,7 @@ def check_schema() -> list[str]:
         return None
 
     deferred = [probe("user_settings", ", ".join(DEFERRED_KEYS)),
-                probe("upload_queue", "id, telegram_id, chat_id, folder_name, files, attempts"),
+                probe("upload_queue", "id, telegram_id, chat_id, folder_name, files, attempts, account_email, folder_id"),
                 probe("upload_queue_state",
                       "telegram_id, chat_id, next_tick_at, flush, paused, status_message_id, summary")]
     parent = [probe("google_accounts", PARENT_COLS)]
@@ -121,10 +116,11 @@ def set_setting(telegram_id: int, field: str, value) -> None:
 # ------------------------------------------------------------ upload queue --
 @_in_thread
 def queue_add(telegram_id: int, chat_id: int, folder_name: str | None,
-              files: list[dict], attempts: int = 0) -> int:
+              files: list[dict], attempts: int = 0, *,
+              account_email: str | None = None, folder_id: str | None = None) -> int:
     resp = _sb().table("upload_queue").insert({
         "telegram_id": telegram_id, "chat_id": chat_id, "folder_name": folder_name,
-        "files": files, "attempts": attempts,
+        "files": files, "attempts": attempts, "account_email": account_email, "folder_id": folder_id,
     }).execute()
     return resp.data[0]["id"]
 
@@ -262,6 +258,16 @@ def get_account_by_id(telegram_id: int, account_id: int) -> dict | None:
         .eq("id", account_id)
         .limit(1)
         .execute()
+    )
+    return _decrypted(resp.data[0]) if resp.data else None
+
+
+@_in_thread
+def get_account_by_email(telegram_id: int, email: str) -> dict | None:
+    resp = (
+        _sb().table("google_accounts").select(_account_cols())
+        .eq("telegram_id", telegram_id).eq("email", email)
+        .limit(1).execute()
     )
     return _decrypted(resp.data[0]) if resp.data else None
 

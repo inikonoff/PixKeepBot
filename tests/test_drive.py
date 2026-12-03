@@ -220,3 +220,27 @@ def test_trashed_parent_folder_is_reported(tmp_path, monkeypatch, no_backoff):
     with pytest.raises(ParentFolderMissing):
         asyncio.run(_with_server(fake, monkeypatch, lambda: delivery.upload_all(
             account, _items(tmp_path, b"x"), "T")))
+
+
+def test_scheduled_destination_is_shared_before_upload_and_reused_by_id(tmp_path, monkeypatch, no_backoff):
+    fake = FakeDrive()
+    account = _account("good")
+
+    async def go():
+        folder_id, link = await delivery.share_destination(account, "Trip")
+        existing_id, existing_link = await delivery.share_destination(account, "Trip")
+        assert (existing_id, existing_link) == (folder_id, link)
+        assert folder_id in fake.public
+        assert not [f for f in fake.files.values() if f["mime"] == "file"]
+
+        # The user can rename the Drive folder while the batch is waiting.
+        fake.files[folder_id]["name"] = "Renamed"
+        fake.calls.clear()
+        results, final_link, final_id = await delivery.upload_all(
+            account, _items(tmp_path, b"x"), "Trip", target_id=folder_id)
+        assert (final_id, final_link) == (folder_id, link)
+        assert fake.files[results[0]["file_id"]]["parents"] == [folder_id]
+        assert ("POST", "/drive/v3/files") not in fake.calls
+        assert ("POST", f"/drive/v3/files/{folder_id}/permissions") not in fake.calls
+
+    asyncio.run(_with_server(fake, monkeypatch, go))

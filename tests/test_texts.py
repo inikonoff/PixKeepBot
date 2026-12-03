@@ -97,11 +97,11 @@ def test_queue_texts():
     from datetime import datetime, timezone
     entries = [{"files": [{}, {}]}, {"files": [{}]}]
     at = datetime(2026, 10, 29, 10, 47, tzinfo=timezone.utc)    # 13:47 Minsk
-    status = texts.queue_status(entries, at, False, False, "14:00", texts.queue_added(2, EVIL))
+    status = texts.queue_status(entries, at, False)
     _valid(status)
-    assert "2 пачки, 3 файла" in status and "≈ в 13:47" in status and "до 14:00" in status
-    _valid(texts.queue_status(entries, at, True, False, "14:00"))
-    _valid(texts.queue_status(entries, None, False, True, ""))
+    assert "2 пачки, 3 файла" in status and "29.10 в 13:47" in status
+    _valid(texts.queue_status(entries, None, True))
+    _valid(texts.queue_added(2, EVIL, "https://d/f/A"))
     summary = texts.queue_summary([
         {"folder_id": "A", "folder_name": EVIL, "link": "https://d/f/A", "uploaded": 3, "duplicates": 1, "unclean": 0},
         {"folder_id": "A", "folder_name": EVIL, "link": "https://d/f/A", "uploaded": 2, "duplicates": 0, "unclean": 1},
@@ -110,7 +110,7 @@ def test_queue_texts():
     _valid(summary)
     assert "3 пачки, 6 файлов" in summary and summary.count("📁") == 2 and "— 5 файлов" in summary
     for t in (texts.queue_dropped([EVIL], EVIL), texts.queue_no_account(), texts.queue_revoked(),
-              texts.queue_crashed(), texts.queue_added(1, None)):
+              texts.queue_crashed(), texts.queue_destination_missing(EVIL), texts.queue_no_account(EVIL)):
         _valid(t)
 
 

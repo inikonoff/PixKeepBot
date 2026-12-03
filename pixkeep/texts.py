@@ -240,10 +240,6 @@ def batches(n: int) -> str:
     return plural(n, "пачка", "пачки", "пачек")
 
 
-def _hm(dt: datetime) -> str:
-    return dt.astimezone(LOCAL_TZ).strftime("%H:%M")
-
-
 def deferred_intake(refs: list, rejected: list[tuple[str, str]]) -> str:
     """Note for a batch going into the queue (files are not downloaded yet)."""
     parts = [f"🕒 <b>В очередь: {files(len(refs))}</b>"]
@@ -256,26 +252,21 @@ def deferred_intake(refs: list, rejected: list[tuple[str, str]]) -> str:
     return "\n\n".join(parts)
 
 
-def queue_added(n: int, folder_name: str | None) -> str:
-    where = f"📁 <b>{esc(folder_name)}</b>" if folder_name else "📁 папка по дате съёмки"
-    return f"➕ Добавлено: {files(n)} → {where}"
+def queue_added(n: int, folder_name: str, link: str) -> str:
+    return (f"➕ В очереди: {files(n)}\n"
+            f'📁 <a href="{esc(link, quote=True)}">{esc(folder_name)}</a>')
 
 
-def queue_status(entries: list[dict], next_at: datetime | None, flush: bool, paused: bool,
-                 deadline: str | None, added: str | None = None) -> str:
+def queue_status(entries: list[dict], next_at: datetime | None, paused: bool) -> str:
     n_files = sum(len(e["files"]) for e in entries)
-    lines = []
-    if added:
-        lines += [added, ""]
-    lines.append(f"🕒 <b>Очередь загрузки</b> · {batches(len(entries))}, {files(n_files)}")
+    lines = [f"🕒 <b>Очередь загрузки</b> · {batches(len(entries))}, {files(n_files)}"]
     if paused:
         lines.append("⏸ На паузе — см. сообщение выше")
-    elif next_at and flush:
-        lines.append(f"В {_hm(next_at)} загружу всё, что останется")
     elif next_at:
-        lines.append(f"Следующая пачка ≈ в {_hm(next_at)}")
-        if deadline:
-            lines.append(f"<i>Всё уйдёт до {esc(deadline)}</i>")
+        local = next_at.astimezone(LOCAL_TZ)
+        lines.append(f"Начну загрузку всех файлов {local:%d.%m} в {local:%H:%M} по Минску")
+    else:
+        lines.append("Укажи время загрузки в /settings")
     return "\n".join(lines)
 
 
@@ -305,8 +296,16 @@ def queue_dropped(names: list[str], reason: str) -> str:
             + name_list(names) + f"\n<i>{esc(reason[:300])}</i>\nИх сообщения остались в чате.")
 
 
-def queue_no_account() -> str:
+def queue_no_account(email: str | None = None) -> str:
+    if email:
+        return (f"⏸ <b>Очередь на паузе</b>: аккаунт {esc(email)} отключён. "
+                "Подключи его снова через /start и нажми «Продолжить очередь».")
     return "⏸ <b>Очередь на паузе</b>: нет активного Google-аккаунта. Подключи его в /start или выбери в /accounts."
+
+
+def queue_destination_missing(name: str) -> str:
+    return (f"⏸ <b>Очередь на паузе</b>: папка «{esc(name)}» недоступна. "
+            "Если она в корзине Google Диска, восстанови её и нажми «Продолжить очередь».")
 
 
 def queue_revoked() -> str:

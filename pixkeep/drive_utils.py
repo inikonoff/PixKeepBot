@@ -223,6 +223,10 @@ async def publish_and_get_url(session: aiohttp.ClientSession, token: str,
     ) as resp:
         await _check(resp, ok=(200, 201))
 
+    return folder_url(folder_id)
+
+
+def folder_url(folder_id: str) -> str:
     return f"https://drive.google.com/drive/folders/{folder_id}"
 
 
