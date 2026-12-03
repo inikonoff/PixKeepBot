@@ -190,6 +190,24 @@ def test_links_are_sent_before_all_batches_upload_together(world):
     assert any("Очередь загрузки" in t for t in bot.sent[:-1])     # status message
 
 
+def test_new_batch_moves_updated_queue_total_below_its_confirmation(world, monkeypatch):
+    store, bot, _, _ = world
+    monkeypatch.setattr(scheduler, "plan_next", lambda now, value: now + timedelta(hours=1))
+
+    async def go():
+        await scheduler.enqueue(1, 1, _refs(1, 2), "Trip")
+        previous_status = store.state[1]["status_message_id"]
+        assert "1 пачка, 2 файла" in bot.sent[-1]
+
+        await scheduler.enqueue(1, 1, _refs(3, 2), "Trip")
+        assert "Добавлено в очередь: 2 файла" in bot.sent[-2]
+        assert "2 пачки, 4 файла" in bot.sent[-1]
+        assert store.state[1]["status_message_id"] != previous_status
+        assert bot.deleted == [previous_status]
+
+    asyncio.run(go())
+
+
 def test_failed_files_retry_after_first_pass_then_are_dropped(world):
     store, bot, uploads, fail = world
     fail["names"] = {"2.jpg"}

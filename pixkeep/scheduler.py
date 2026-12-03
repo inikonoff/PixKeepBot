@@ -111,7 +111,7 @@ async def enqueue(telegram_id: int, chat_id: int, refs: list[MediaRef], folder_n
         await _schedule(telegram_id, chat_id, upload_time)
     await bot.send_message(chat_id, texts.queue_added(len(refs), folder_name, link), parse_mode="HTML",
                            link_preview_options=LinkPreviewOptions(is_disabled=True))
-    await refresh_status(telegram_id, chat_id)
+    await refresh_status(telegram_id, chat_id, resend=True)
 
 
 async def set_upload_time(telegram_id: int, chat_id: int, upload_time: str) -> None:
@@ -311,8 +311,8 @@ async def _finish(telegram_id: int, state: dict) -> None:
     await db.clear_queue_state(telegram_id)
 
 
-async def refresh_status(telegram_id: int, chat_id: int) -> None:
-    """Keep a single status message for the pending queue."""
+async def refresh_status(telegram_id: int, chat_id: int, *, resend: bool = False) -> None:
+    """Keep a single status message and move it below newly queued files."""
     state = await db.get_queue_state(telegram_id) or {}
     entries = await db.queue_list(telegram_id)
     text = texts.queue_status(entries, _utc(state.get("next_tick_at")) if state.get("flush") else None,
@@ -320,7 +320,7 @@ async def refresh_status(telegram_id: int, chat_id: int) -> None:
     kb = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
         text="⏩ Загрузить всё сейчас", callback_data="q:now")]]) if entries else None
     msg_id = state.get("status_message_id")
-    if msg_id:
+    if msg_id and not resend:
         try:
             await bot.edit_message_text(text, chat_id=chat_id, message_id=msg_id,
                                         parse_mode="HTML", reply_markup=kb)
@@ -328,9 +328,9 @@ async def refresh_status(telegram_id: int, chat_id: int) -> None:
         except Exception as e:
             if "not modified" in str(e):
                 return
-    if msg_id:
-        with contextlib.suppress(Exception):
-            await bot.delete_message(chat_id, msg_id)
     msg = await bot.send_message(chat_id, text, parse_mode="HTML", reply_markup=kb,
                                  disable_notification=True)
     await db.set_queue_state(telegram_id, chat_id, status_message_id=msg.message_id)
+    if msg_id:
+        with contextlib.suppress(Exception):
+            await bot.delete_message(chat_id, msg_id)

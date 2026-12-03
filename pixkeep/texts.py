@@ -253,7 +253,7 @@ def deferred_intake(refs: list, rejected: list[tuple[str, str]]) -> str:
 
 
 def queue_added(n: int, folder_name: str, link: str) -> str:
-    return (f"➕ В очереди: {files(n)}\n"
+    return (f"➕ Добавлено в очередь: {files(n)}\n"
             f'📁 <a href="{esc(link, quote=True)}">{esc(folder_name)}</a>')
 
 
