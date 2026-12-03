@@ -13,6 +13,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime
+from weakref import WeakValueDictionary
 
 from aiogram.types import CopyTextButton, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions
 
@@ -34,6 +35,7 @@ from pixkeep.oauth import TokenRevokedError, build_auth_url
 from pixkeep.runtime import LOCAL_TZ, bot, heartbeat
 
 UPLOAD_CONCURRENCY = 4
+_folder_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
 
 def md5_file(path: str) -> str:
@@ -56,7 +58,7 @@ def plan_uploads(names: list[str], hashes: list[str], known: dict[str, str],
     seen = dict(known)
     plan: list[str | None] = []
     for name, h in zip(names, hashes):
-        wants_replace = (replace_duplicates and name in names_in_folder
+        wants_replace = (replace_duplicates and names_in_folder.get(name)
                          and h not in names_in_folder[name])
         if h in seen and not wants_replace:
             plan.append(seen[h])
@@ -64,6 +66,11 @@ def plan_uploads(names: list[str], hashes: list[str], known: dict[str, str],
             seen[h] = name
             plan.append(None)
     return plan
+
+
+def _next_file_number(names: dict[str, set[str]]) -> int:
+    stems = (os.path.splitext(name)[0] for name in names)
+    return max((int(stem) for stem in stems if stem.isascii() and stem.isdecimal()), default=0) + 1
 
 
 class DestinationMissing(Exception):
@@ -86,7 +93,8 @@ async def share_destination(account: dict, folder_name: str) -> tuple[str, str]:
 
 async def upload_all(account: dict, items: list[dict], folder_name: str,
                      replace_duplicates: bool = False,
-                     on_progress=None, *, target_id: str | None = None) -> tuple[list[dict], str, str]:
+                     on_progress=None, *, target_id: str | None = None,
+                     number_files: bool = False) -> tuple[list[dict], str, str]:
     """Upload every item into the folder, concurrently (UPLOAD_CONCURRENCY),
     continuing past individual failures. Returns (results, link, folder_id).
 
@@ -96,8 +104,11 @@ async def upload_all(account: dict, items: list[dict], folder_name: str,
 
     replace_duplicates: a file whose name already exists in the folder gets
     its content overwritten in place (same id, same link) instead of a second
-    copy being created alongside it."""
+    copy being created alongside it. Numbered files always append to the
+    destination's numeric sequence and still skip duplicate content."""
     folder_name = folder_name.strip()
+    replace_duplicates = replace_duplicates and not number_files
+    items = list(items)
     sem = asyncio.Semaphore(UPLOAD_CONCURRENCY)
     results: list[dict | None] = [None] * len(items)
 
@@ -109,54 +120,71 @@ async def upload_all(account: dict, items: list[dict], folder_name: str,
         else:
             folder_id = await _ensure_destination(drive, account, folder_name)
 
-        try:
-            known, names_in_folder = await drive.call(lambda s, t: list_folder_md5(s, t, folder_id))
-        except TokenRevokedError:
-            raise
-        except Exception as e:
-            logging.warning(f"duplicate check against folder skipped: {e}")
-            known, names_in_folder = {}, {}
-        hashes = await asyncio.gather(*[asyncio.to_thread(md5_file, it["upload_path"]) for it in items])
-        plan = plan_uploads([it["upload_name"] for it in items], hashes, known,
-                            names_in_folder, replace_duplicates)
-        to_upload = []
-        for i, (it, dup_of) in enumerate(zip(items, plan)):
-            if dup_of is not None:
-                results[i] = {**it, "success": True, "error": None,
-                              "file_id": None, "duplicate_of": dup_of}
-            else:
+        # Serialize the folder snapshot and writes across chats in this process.
+        async with _folder_locks.setdefault(folder_id, asyncio.Lock()):
+            try:
+                known, names_in_folder = await drive.call(lambda s, t: list_folder_md5(s, t, folder_id))
+            except TokenRevokedError:
+                raise
+            except Exception as e:
+                if number_files:
+                    raise RuntimeError("Не удалось проверить нумерацию в папке Google Диска.") from e
+                logging.warning(f"duplicate check against folder skipped: {e}")
+                known, names_in_folder = {}, {}
+            hashes = await asyncio.gather(*[asyncio.to_thread(md5_file, it["upload_path"]) for it in items])
+            plan = plan_uploads([it["upload_name"] for it in items], hashes, known,
+                                names_in_folder, replace_duplicates)
+            to_upload = []
+            number = _next_file_number(names_in_folder) if number_files else 0
+            numbered_names = dict(known) if number_files else {}
+            for i, (it, digest, dup_of) in enumerate(zip(items, hashes, plan)):
+                if dup_of is not None:
+                    results[i] = {**it, "success": True, "error": None, "file_id": None,
+                                  "duplicate_of": numbered_names[digest] if number_files else dup_of}
+                    continue
+                if number_files:
+                    ext = os.path.splitext(it["upload_path"])[1] or ".jpg"
+                    name = f"{number:03d}{ext}"
+                    items[i] = {**it, "upload_name": name}
+                    numbered_names[digest] = name
+                    number += 1
                 to_upload.append(i)
 
-        done = len(items) - len(to_upload)
-        total = len(items)
+            done = len(items) - len(to_upload)
+            total = len(items)
 
-        async def _put_one(session, token, it: dict) -> str:
-            existing_id = None
-            if replace_duplicates:
-                existing_id = await find_file_in_folder(session, token, folder_id, it["upload_name"])
-            if existing_id:
-                await replace_file_content(session, token, it["upload_path"], existing_id)
-                return existing_id
-            return await upload_file(session, token, it["upload_path"], folder_id, it["upload_name"])
+            async def _put_one(session, token, it: dict) -> str:
+                existing_id = None
+                if replace_duplicates:
+                    existing_id = await find_file_in_folder(session, token, folder_id, it["upload_name"])
+                if existing_id:
+                    await replace_file_content(session, token, it["upload_path"], existing_id)
+                    return existing_id
+                return await upload_file(session, token, it["upload_path"], folder_id, it["upload_name"])
 
-        async def _upload_one(i: int) -> None:
-            nonlocal done
-            it = items[i]
-            async with sem:
-                try:
-                    fid = await drive.call(lambda s, t: _put_one(s, t, it))
-                    results[i] = {**it, "success": True, "error": None, "file_id": fid}
-                except Exception as e:
-                    logging.error(f"upload failed for {it['upload_name']}: {e}")
-                    results[i] = {**it, "success": False, "error": str(e)}
-            done += 1
-            if on_progress:
-                with contextlib.suppress(Exception):
-                    await on_progress(done, total)
+            async def _upload_one(i: int) -> None:
+                nonlocal done
+                it = items[i]
+                async with sem:
+                    try:
+                        fid = await drive.call(lambda s, t: _put_one(s, t, it))
+                        results[i] = {**it, "success": True, "error": None, "file_id": fid}
+                    except Exception as e:
+                        logging.error(f"upload failed for {it['upload_name']}: {e}")
+                        results[i] = {**it, "success": False, "error": str(e)}
+                done += 1
+                if on_progress:
+                    with contextlib.suppress(Exception):
+                        await on_progress(done, total)
 
-        await asyncio.gather(*[_upload_one(i) for i in to_upload])
-        link = (folder_url(folder_id) if target_id else
-                await drive.call(lambda s, t: publish_and_get_url(s, t, folder_id)))
+            await asyncio.gather(*[_upload_one(i) for i in to_upload])
+            if number_files:
+                failed_by_hash = {hashes[i]: results[i]["error"] for i in to_upload if not results[i]["success"]}
+                for i, digest in enumerate(hashes):
+                    if plan[i] is not None and digest in failed_by_hash:
+                        results[i] = {**items[i], "success": False, "error": failed_by_hash[digest]}
+            link = (folder_url(folder_id) if target_id else
+                    await drive.call(lambda s, t: publish_and_get_url(s, t, folder_id)))
     return results, link, folder_id
 
 
@@ -232,7 +260,8 @@ async def upload_and_record(account: dict, telegram_id: int, items: list[dict], 
     Raises TokenRevokedError / other errors of the upload itself."""
     user_settings = await db.get_settings(telegram_id)
     results, link, folder_id = await upload_all(
-        account, items, folder_name, user_settings["replace_duplicates"], on_progress, target_id=target_id)
+        account, items, folder_name, user_settings["replace_duplicates"], on_progress,
+        target_id=target_id, number_files=user_settings["anonymize_names"])
     out = Outcome(results=results, link=link, folder_id=folder_id,
                   folder_name=folder_name.strip(), email=account["email"])
 

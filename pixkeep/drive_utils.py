@@ -289,14 +289,14 @@ async def list_folder_md5(session: aiohttp.ClientSession, token: str,
                           folder_id: str) -> tuple[dict[str, str], dict[str, set[str]]]:
     """For every non-trashed file directly inside folder_id (only files this
     app can see, i.e. the ones it created) returns two maps:
-    md5 -> file name, and file name -> set of md5s."""
+    md5 -> file name, and file name -> set of md5s (possibly empty)."""
     out: dict[str, str] = {}
     by_name: dict[str, set[str]] = {}
     page = None
     while True:
         params = {
             "q": f"'{folder_id}' in parents and trashed=false",
-            "fields": "nextPageToken,files(name,md5Checksum)",
+            "fields": "nextPageToken,files(name,md5Checksum,mimeType)",
             "pageSize": 1000,
         }
         if page:
@@ -305,9 +305,12 @@ async def list_folder_md5(session: aiohttp.ClientSession, token: str,
             await _check(resp, ok=(200,))
             data = await resp.json()
         for f in data.get("files", []):
+            if f.get("mimeType") == "application/vnd.google-apps.folder":
+                continue
+            hashes = by_name.setdefault(f["name"], set())
             if f.get("md5Checksum"):
                 out.setdefault(f["md5Checksum"], f["name"])
-                by_name.setdefault(f["name"], set()).add(f["md5Checksum"])
+                hashes.add(f["md5Checksum"])
         page = data.get("nextPageToken")
         if not page:
             return out, by_name

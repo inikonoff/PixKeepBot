@@ -94,9 +94,9 @@ def intake_note(batch, settings: dict) -> str:
 
     done = [
         "🧹 Метаданные — удаляю (EXIF, GPS)" if settings["clean_metadata"] else "🧹 Метаданные — оставляю",
-        "🔤 Имена — 001, 002…" if settings["anonymize_names"] else "🔤 Имена — оригинальные",
+        "🔤 Имена — продолжу нумерацию в папке" if settings["anonymize_names"] else "🔤 Имена — оригинальные",
     ]
-    if settings["replace_duplicates"]:
+    if settings["replace_duplicates"] and not settings["anonymize_names"]:
         done.append("♻️ Одноимённые файлы в папке заменю")
     if settings["upload_list"]:
         done.append("📝 Положу в папку список файлов")

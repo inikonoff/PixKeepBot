@@ -244,3 +244,50 @@ def test_scheduled_destination_is_shared_before_upload_and_reused_by_id(tmp_path
         assert ("POST", f"/drive/v3/files/{folder_id}/permissions") not in fake.calls
 
     asyncio.run(_with_server(fake, monkeypatch, go))
+
+
+def test_numbering_continues_in_destination_and_skips_duplicates(tmp_path, monkeypatch, no_backoff):
+    fake = FakeDrive()
+    account = _account("good")
+
+    async def settings(_):
+        return {**db.DEFAULT_SETTINGS, "anonymize_names": True, "replace_duplicates": True}
+
+    async def quota(*args, **kwargs):
+        return None
+
+    async def record(*args, **kwargs):
+        return 42
+
+    monkeypatch.setattr(db, "get_settings", settings)
+    monkeypatch.setattr(db, "save_upload", record)
+    monkeypatch.setattr(delivery, "account_quota", quota)
+
+    async def go():
+        first = await delivery.upload_and_record(account, 1, _items(tmp_path, b"a", b"b"), "Trip", None)
+        assert [r["upload_name"] for r in first.uploaded] == ["001.jpg", "002.jpg"]
+
+        # Include a numbered file with a different extension and no MD5.
+        fake.files["numeric"] = {"name": "007.png", "parents": [first.folder_id], "mime": "file"}
+        batch = _items(tmp_path, b"a", b"c", b"c", b"d")
+        second = await delivery.upload_and_record(account, 1, batch, "Trip", None, target_id=first.folder_id)
+        assert [r["upload_name"] for r in second.uploaded] == ["008.jpg", "009.jpg"]
+        assert [r["duplicate_of"] for r in second.duplicates] == ["001.jpg", "008.jpg"]
+        assert [fake.files[r["file_id"]]["name"] for r in first.uploaded] == ["001.jpg", "002.jpg"]
+
+        third = await delivery.upload_and_record(account, 1, _items(tmp_path, b"e"), "Other", None)
+        assert [r["upload_name"] for r in third.uploaded] == ["001.jpg"]
+
+    asyncio.run(_with_server(fake, monkeypatch, go))
+
+
+def test_numbered_duplicate_is_retryable_if_its_upload_failed(tmp_path, monkeypatch, no_backoff):
+    fake = FakeDrive()
+
+    async def broken_upload(*args, **kwargs):
+        raise RuntimeError("upload failed")
+
+    monkeypatch.setattr(delivery, "upload_file", broken_upload)
+    results, _, _ = asyncio.run(_with_server(fake, monkeypatch, lambda: delivery.upload_all(
+        _account("good"), _items(tmp_path, b"x", b"x"), "Trip", number_files=True)))
+    assert [r["success"] for r in results] == [False, False]

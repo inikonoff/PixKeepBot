@@ -46,7 +46,7 @@ def _settings_keyboard(s: dict, account: dict | None = None) -> InlineKeyboardMa
             callback_data="toggle:clean_metadata",
         )],
         [InlineKeyboardButton(
-            text=f"{rename_mark} Обезличивать имена (001, 002…)",
+            text=f"{rename_mark} Нумеровать файлы по порядку в папке",
             callback_data="toggle:anonymize_names",
         )],
         [InlineKeyboardButton(
@@ -54,7 +54,7 @@ def _settings_keyboard(s: dict, account: dict | None = None) -> InlineKeyboardMa
             callback_data="toggle:auto_date_folder",
         )],
         [InlineKeyboardButton(
-            text=f"{replace_mark} Заменять файлы с таким же именем",
+            text=f"{replace_mark} Заменять одноимённые (без нумерации)",
             callback_data="toggle:replace_duplicates",
         )],
         [InlineKeyboardButton(

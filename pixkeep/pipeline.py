@@ -154,11 +154,6 @@ async def prepare_batch(refs: list[MediaRef], settings: dict, work_dir: str) -> 
         for it in items:
             it["upload_path"] = it["path"]
 
-    width = max(3, len(str(len(items))))
-    for i, it in enumerate(items, start=1):
-        if settings["anonymize_names"]:
-            ext = os.path.splitext(it["upload_path"])[1] or ".jpg"
-            it["upload_name"] = f"{i:0{width}d}{ext}"
-        else:
-            it["upload_name"] = it["orig_name"]
+    for it in items:
+        it["upload_name"] = it["orig_name"]
     return batch
