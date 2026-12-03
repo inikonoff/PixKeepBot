@@ -291,6 +291,7 @@ def test_calendar_grouping_uses_all_folder_pages_and_keeps_file_timestamps(world
                 ("Сентябрь", ["01.09", "03.09"]),
                 ("Другие папки", ["Альбом", "31.09.26"]),
             ]
+            assert payload["items"][0]["image"] is True
             assert payload["items"][0]["createdTime"] == "2026-09-03T09:24:00Z"
             assert payload["items"][0]["modifiedTime"] == "2026-09-04T15:31:00Z"
             assert payload["nextPageToken"] == "files-2"

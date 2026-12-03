@@ -26,6 +26,21 @@
       <button id="more" class="secondary" type="button" hidden>Показать ещё</button>
     </section>
   </main>
+  <dialog id="photo-viewer" aria-labelledby="photo-title">
+    <header class="photo-bar">
+      <div><h2 id="photo-title"></h2><p id="photo-position" aria-live="polite"></p></div>
+      <button id="close-photo" type="button" aria-label="Закрыть фото">×</button>
+    </header>
+    <div id="photo-stage">
+      <img id="photo-image" alt="" draggable="false" hidden>
+      <p id="photo-message" role="status"></p>
+    </div>
+    <footer class="photo-controls">
+      <button id="previous-photo" type="button" aria-label="Предыдущее фото">‹</button>
+      <button id="photo-details" type="button">Сведения</button>
+      <button id="next-photo" type="button" aria-label="Следующее фото">›</button>
+    </footer>
+  </dialog>
   <dialog id="details" aria-labelledby="detail-title">
     <div class="sheet-head"><h2 id="detail-title"></h2><button id="close-details" aria-label="Закрыть" type="button">×</button></div>
     <div id="preview"></div>

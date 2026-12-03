@@ -156,6 +156,7 @@ def public_item(item):
         "id": item["id"], "name": item["name"], "type": "folder" if mime == FOLDER else "file",
         "mimeType": mime, "size": int(item["size"]) if item.get("size") else None,
         "createdTime": item.get("createdTime"), "modifiedTime": item.get("modifiedTime"),
+        "image": mime in IMAGE_TYPES,
         "thumbnail": bool(item.get("thumbnailLink")),
         "preview": mime in IMAGE_TYPES and int(item.get("size") or 0) <= 12 * 1024**2,
         "canRename": bool(item.get("capabilities", {}).get("canRename")),

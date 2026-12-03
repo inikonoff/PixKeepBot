@@ -5,9 +5,14 @@ const el = (id) => document.getElementById(id);
 const items = el("items");
 const details = el("details");
 const prompt = el("prompt");
+const viewer = el("photo-viewer");
+const photoStage = el("photo-stage");
+const photoImage = el("photo-image");
 const dateFormat = new Intl.DateTimeFormat("ru", { dateStyle: "medium" });
 const dateTimeFormat = new Intl.DateTimeFormat("ru", { dateStyle: "medium", timeStyle: "short" });
 const urls = new Map();
+const thumbnails = new Map();
+const THUMBNAIL_LIMIT = 24;
 const observer = new IntersectionObserver((entries) => {
   for (const entry of entries) {
     if (!entry.isIntersecting) continue;
@@ -24,14 +29,19 @@ let navigation = 0;
 let detailRequest = 0;
 let action;
 let syncing = false;
+let photos = [];
+let photoIndex = -1;
+let photoRequest;
+let galleryPaging = false;
+let swipe;
 
-async function api(path, { method = "GET", body, scoped = true, binary = false } = {}) {
+async function api(path, { method = "GET", body, scoped = true, binary = false, signal } = {}) {
   const headers = new Headers();
   if (token) headers.set("Authorization", `Bearer ${token}`);
   if (scoped && account) headers.set("X-PixKeep-Account", account.id);
   if (body) headers.set("Content-Type", "application/json");
   const response = await fetch(`/api/tma/${path}`, {
-    method, headers, body: body ? JSON.stringify(body) : undefined,
+    method, headers, signal, body: body ? JSON.stringify(body) : undefined,
   });
   if (response.ok && binary) return response.blob();
   const data = await response.json();
@@ -74,12 +84,31 @@ function forgetImages(container) {
   }
 }
 
+function photoBlob(id, kind, signal) {
+  const path = `file/${encodeURIComponent(id)}/${kind}`;
+  if (kind !== "thumbnail") return api(path, { binary: true, signal });
+  const cacheKey = `${account?.id}:${id}`;
+  const cached = thumbnails.get(cacheKey);
+  if (cached) {
+    thumbnails.delete(cacheKey);
+    thumbnails.set(cacheKey, cached);
+    return cached;
+  }
+  const request = api(path, { binary: true }).catch((error) => {
+    if (thumbnails.get(cacheKey) === request) thumbnails.delete(cacheKey);
+    throw error;
+  });
+  thumbnails.set(cacheKey, request);
+  if (thumbnails.size > THUMBNAIL_LIMIT) thumbnails.delete(thumbnails.keys().next().value);
+  return request;
+}
+
 async function loadImage(img) {
   const sourceAccount = account?.id;
   for (const kind of img.dataset.kinds.split(" ")) {
     if (!img.isConnected || img.dataset.cancelled || account?.id !== sourceAccount) return;
     try {
-      const blob = await api(`file/${encodeURIComponent(img.dataset.id)}/${kind}`, { binary: true });
+      const blob = await photoBlob(img.dataset.id, kind);
       if (!img.isConnected || img.dataset.cancelled || account?.id !== sourceAccount) return;
       const url = URL.createObjectURL(blob);
       urls.set(img, url);
@@ -116,7 +145,11 @@ function notice(message, retry) {
 }
 
 function tile(item) {
-  const row = button("", () => item.type === "folder" ? openFolder(item.id) : openFile(item.id));
+  const row = button("", () => {
+    if (item.type === "folder") openFolder(item.id);
+    else if (isViewablePhoto(item)) openPhoto(item.id);
+    else openFile(item.id);
+  });
   row.className = "item";
   row.setAttribute("aria-label", item.name);
   const visual = node("span", "", "visual");
@@ -160,6 +193,9 @@ function catalogGroup(label) {
 async function openFolder(id, page = null, message = "") {
   const run = ++navigation;
   if (!page) {
+    if (viewer.open) viewer.close();
+    photos = [];
+    thumbnails.clear();
     folderId = id;
     nextPage = null;
     forgetImages(items);
@@ -180,6 +216,7 @@ async function openFolder(id, page = null, message = "") {
         items.append(section);
       }
     }
+    photos.push(...result.items.filter(isViewablePhoto));
     if (result.items.length) {
       let section = el("catalog-files");
       if (!section) {
@@ -202,6 +239,103 @@ async function openFolder(id, page = null, message = "") {
   } finally {
     if (run === navigation) el("more").disabled = false;
   }
+}
+
+function isViewablePhoto(item) {
+  return item.image && (item.preview || item.thumbnail);
+}
+
+function updatePhotoControls() {
+  el("photo-position").textContent = nextPage
+    ? `Фото ${photoIndex + 1}`
+    : `${photoIndex + 1} из ${photos.length}`;
+  el("previous-photo").disabled = photoIndex <= 0;
+  el("next-photo").disabled = photoIndex >= photos.length - 1 && (!nextPage || galleryPaging);
+}
+
+function clearPhoto() {
+  photoRequest?.abort();
+  photoRequest = null;
+  if (urls.has(photoImage)) URL.revokeObjectURL(urls.get(photoImage));
+  urls.delete(photoImage);
+  photoImage.removeAttribute("src");
+  photoImage.hidden = true;
+}
+
+function showPhotoBlob(blob) {
+  const previous = urls.get(photoImage);
+  const url = URL.createObjectURL(blob);
+  urls.set(photoImage, url);
+  photoImage.src = url;
+  photoImage.hidden = false;
+  if (previous) URL.revokeObjectURL(previous);
+  el("photo-message").textContent = "";
+}
+
+async function openPhoto(id) {
+  const index = photos.findIndex((photo) => photo.id === id);
+  if (index < 0) return;
+  photoIndex = index;
+  const photo = photos[index];
+  clearPhoto();
+  const request = new AbortController();
+  photoRequest = request;
+  const current = () => viewer.open && !request.signal.aborted;
+  el("photo-title").textContent = photo.name;
+  photoImage.alt = photo.name;
+  el("photo-message").textContent = "Загружаю фото…";
+  if (!viewer.open) viewer.showModal();
+  tg?.BackButton?.show();
+  updatePhotoControls();
+
+  const thumbnail = photo.thumbnail ? photoBlob(id, "thumbnail").catch(() => null) : null;
+  const full = photo.preview ? (async () => {
+    // While swiping quickly, thumbnails are enough. Only download the larger
+    // preview if this photo is still open after a short pause.
+    if (thumbnail) await new Promise((resolve) => setTimeout(resolve, 140));
+    if (!current()) return null;
+    return photoBlob(id, "preview", request.signal).catch(() => null);
+  })() : null;
+  for (const neighbor of [photos[index - 1], photos[index + 1]]) {
+    if (neighbor?.thumbnail) photoBlob(neighbor.id, "thumbnail").catch(() => {});
+  }
+  let fullDisplayed = false;
+  const quick = thumbnail?.then((blob) => {
+    if (current() && blob && !fullDisplayed) showPhotoBlob(blob);
+  });
+  const quality = full?.then((blob) => {
+    if (current() && blob) {
+      fullDisplayed = true;
+      showPhotoBlob(blob);
+    }
+  });
+  await Promise.all([quick, quality]);
+  if (current() && photoImage.hidden) el("photo-message").textContent = "Не удалось загрузить фото.";
+}
+
+async function movePhoto(step) {
+  if (!viewer.open) return;
+  const target = photoIndex + step;
+  if (target < 0) return;
+  if (target >= photos.length && nextPage && !galleryPaging) {
+    galleryPaging = true;
+    updatePhotoControls();
+    const currentFolder = folderId;
+    const currentPhoto = photoRequest;
+    let page = nextPage;
+    try {
+      while (target >= photos.length && page && viewer.open && photoRequest === currentPhoto) {
+        await openFolder(currentFolder, page);
+        if (nextPage === page || folderId !== currentFolder) break;
+        page = nextPage;
+      }
+    } finally {
+      galleryPaging = false;
+      if (viewer.open) updatePhotoControls();
+    }
+    if (!viewer.open || photoRequest !== currentPhoto) return;
+  }
+  if (photos[target]) openPhoto(photos[target].id);
 }
 
 async function openFile(id) {
@@ -298,6 +432,8 @@ async function syncAccount(initial = false) {
     ++navigation;
     ++detailRequest;
     account = current;
+    thumbnails.clear();
+    if (viewer.open) viewer.close();
     if (prompt.open) prompt.close();
     if (details.open) details.close();
     forgetImages(items);
@@ -313,6 +449,8 @@ async function syncAccount(initial = false) {
     if (initial || [401, 403].includes(error.status)) {
       ++navigation;
       ++detailRequest;
+      thumbnails.clear();
+      if (viewer.open) viewer.close();
       forgetImages(items);
       items.replaceChildren();
       if (prompt.open) prompt.close();
@@ -328,6 +466,40 @@ async function syncAccount(initial = false) {
     syncing = false;
   }
 }
+
+el("close-photo").onclick = () => viewer.close();
+el("previous-photo").onclick = () => movePhoto(-1);
+el("next-photo").onclick = () => movePhoto(1);
+el("photo-details").onclick = () => {
+  const photo = photos[photoIndex];
+  viewer.close();
+  if (photo) openFile(photo.id);
+};
+viewer.addEventListener("close", () => {
+  if (viewer.open) return;
+  clearPhoto();
+  swipe = null;
+  if (el("crumbs").childElementCount <= 1) tg?.BackButton?.hide();
+});
+viewer.addEventListener("keydown", (event) => {
+  if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
+    event.preventDefault();
+    movePhoto(event.key === "ArrowLeft" ? -1 : 1);
+  }
+});
+photoStage.addEventListener("pointerdown", (event) => {
+  if (!event.isPrimary || event.button !== 0) return;
+  swipe = { id: event.pointerId, x: event.clientX, y: event.clientY };
+  photoStage.setPointerCapture(event.pointerId);
+});
+photoStage.addEventListener("pointercancel", () => { swipe = null; });
+photoStage.addEventListener("pointerup", (event) => {
+  if (swipe?.id !== event.pointerId) return;
+  const dx = event.clientX - swipe.x;
+  const dy = event.clientY - swipe.y;
+  swipe = null;
+  if (Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(dy) * 1.3) movePhoto(dx < 0 ? 1 : -1);
+});
 
 el("grid").onclick = () => setView("grid");
 el("list").onclick = () => setView("list");
@@ -371,6 +543,7 @@ async function start() {
   tg?.onEvent("activated", () => syncAccount());
   tg?.BackButton?.onClick(() => {
     if (prompt.open) prompt.close();
+    else if (viewer.open) viewer.close();
     else if (details.open) details.close();
     else [...el("crumbs").querySelectorAll("button")].at(-1)?.click();
   });
