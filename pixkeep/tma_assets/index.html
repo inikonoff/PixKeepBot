@@ -21,7 +21,7 @@
     </header>
     <div class="folder-bar">
       <nav id="crumbs" aria-label="Путь к папке"></nav>
-      <button id="share-folder" type="button" hidden>Ссылка</button>
+      <button id="share-folder" type="button" aria-label="Скопировать ссылку на папку" title="Скопировать ссылку на папку" hidden>🔗</button>
     </div>
     <section class="content" aria-label="Содержимое папки">
       <div id="notice" role="status"></div>
@@ -37,6 +37,18 @@
     <div id="photo-stage">
       <img id="photo-image" alt="" draggable="false" hidden>
       <p id="photo-message" role="status"></p>
+      <section id="photo-info" aria-labelledby="photo-info-title" hidden>
+        <div class="sheet-head">
+          <h2 id="photo-info-title">Сведения о файле</h2>
+          <button id="close-photo-info" type="button" aria-label="Закрыть сведения">×</button>
+        </div>
+        <p id="photo-info-status" role="status"></p>
+        <dl id="photo-metadata"></dl>
+        <div class="actions">
+          <button id="photo-rename" type="button" hidden>Переименовать</button>
+          <button id="photo-trash" type="button" hidden>В корзину</button>
+        </div>
+      </section>
     </div>
     <footer class="photo-controls">
       <button id="previous-photo" type="button" aria-label="Предыдущее фото">‹</button>

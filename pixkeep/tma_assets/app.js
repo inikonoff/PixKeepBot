@@ -9,6 +9,7 @@ const folderLink = el("folder-link");
 const viewer = el("photo-viewer");
 const photoStage = el("photo-stage");
 const photoImage = el("photo-image");
+const photoInfo = el("photo-info");
 const dateFormat = new Intl.DateTimeFormat("ru", { dateStyle: "medium" });
 const folderDateFormat = new Intl.DateTimeFormat("ru", { day: "2-digit", month: "2-digit", year: "2-digit" });
 const weekdays = ["Вс.", "Пн.", "Вт.", "Ср.", "Чт.", "Пт.", "Сб."];
@@ -37,6 +38,9 @@ let photoIndex = -1;
 let photoRequest;
 let galleryPaging = false;
 let swipe;
+const pointers = new Map();
+let pinch;
+let zoom = { scale: 1, x: 0, y: 0 };
 
 async function api(path, { method = "GET", body, scoped = true, binary = false, signal } = {}) {
   const headers = new Headers();
@@ -203,8 +207,33 @@ async function shareFolder(id) {
   const currentAccount = account?.id;
   share.disabled = true;
   try {
-    const result = await api(`folder/${encodeURIComponent(id)}/share`, { method: "POST" });
-    if (folderId !== id || account?.id !== currentAccount) return;
+    const response = api(`folder/${encodeURIComponent(id)}/share`, { method: "POST" });
+    const stillHere = () => folderId === id && account?.id === currentAccount;
+    let write;
+    if (navigator.clipboard?.write && typeof ClipboardItem === "function") {
+      // Start the clipboard operation during the tap. The URL can arrive later.
+      const text = response.then(({ url }) => {
+        if (!stillHere()) throw new Error("Папка изменилась.");
+        return new Blob([url], { type: "text/plain" });
+      });
+      text.catch(() => {});
+      try {
+        write = navigator.clipboard.write([new ClipboardItem({ "text/plain": text })]).then(
+          () => true, () => false,
+        );
+      } catch {
+        // Some WebViews support writeText but not a deferred ClipboardItem.
+      }
+    }
+    const result = await response;
+    if (!stillHere()) return;
+    const copied = await write;
+    if (!stillHere()) return;
+    if (copied || await copyLink(result.url)) {
+      if (stillHere()) notice("Ссылка скопирована.");
+      return;
+    }
+    if (!stillHere()) return;
     el("folder-url").value = result.url;
     el("open-folder-link").href = result.url;
     el("folder-link-status").textContent = "";
@@ -215,6 +244,15 @@ async function shareFolder(id) {
     notice(error.message, () => shareFolder(id));
   } finally {
     share.disabled = false;
+  }
+}
+
+async function copyLink(url) {
+  try {
+    await navigator.clipboard.writeText(url);
+    return true;
+  } catch {
+    return false;
   }
 }
 
@@ -298,6 +336,11 @@ function clearPhoto() {
   urls.delete(photoImage);
   photoImage.removeAttribute("src");
   photoImage.hidden = true;
+  pointers.clear();
+  pinch = null;
+  swipe = null;
+  setZoom(1, 0, 0);
+  closePhotoInfo();
 }
 
 function showPhotoBlob(blob) {
@@ -387,36 +430,7 @@ async function openFile(id) {
     preview.replaceChildren();
     const kinds = [item.preview && "preview", item.thumbnail && "thumbnail"].filter(Boolean);
     if (kinds.length) preview.append(makeImage(item, kinds));
-    const metadata = el("metadata");
-    metadata.replaceChildren();
-    const timestamp = item.modifiedTime || item.createdTime;
-    const fields = [
-      ["Тип", item.mimeType], ["Размер", size(item.size)],
-      [item.modifiedTime ? "Изменён" : "Создан", timestamp && dateTimeFormat.format(new Date(timestamp))],
-    ];
-    for (const [label, value] of fields) {
-      if (value) metadata.append(node("dt", label), node("dd", value));
-    }
-    el("rename").hidden = !item.canRename;
-    el("trash").hidden = !item.canTrash;
-    el("rename").onclick = () => ask({
-      title: "Переименовать файл", name: item.name, confirm: "Сохранить",
-      run: async (name) => {
-        await mutate(item.id, "rename", { name });
-        details.close();
-        await openFolder(folderId, null, "Имя обновлено.");
-      },
-    });
-    el("trash").onclick = () => ask({
-      title: "Отправить файл в корзину?", text: item.name, confirm: "В корзину",
-      run: async () => {
-        const result = await mutate(item.id, "trash");
-        details.close();
-        const originalAccount = account?.id;
-        await openFolder(folderId, null, "Файл в корзине.");
-        if (result.emptyFolder && account?.id === originalAccount) offerFolderTrash(result.emptyFolder);
-      },
-    });
+    renderFileInfo(item, "", () => details.close());
     if (!details.open) details.showModal();
     const img = preview.querySelector("img");
     if (img) loadImage(img);
@@ -425,6 +439,93 @@ async function openFile(id) {
     if (error.status === 409 && await syncAccount()) return;
     notice(error.message, () => openFile(id));
   }
+}
+
+function renderFileInfo(item, prefix, close) {
+  const metadata = el(prefix + "metadata");
+  metadata.replaceChildren();
+  const timestamp = item.modifiedTime || item.createdTime;
+  const fields = [
+    ["Тип", item.mimeType], ["Размер", size(item.size)],
+    [item.modifiedTime ? "Изменён" : "Создан", timestamp && dateTimeFormat.format(new Date(timestamp))],
+  ];
+  for (const [label, value] of fields) {
+    if (value) metadata.append(node("dt", label), node("dd", value));
+  }
+  el(prefix + "rename").hidden = !item.canRename;
+  el(prefix + "trash").hidden = !item.canTrash;
+  el(prefix + "rename").onclick = () => ask({
+    title: "Переименовать файл", name: item.name, confirm: "Сохранить",
+    run: async (name) => {
+      await mutate(item.id, "rename", { name });
+      close();
+      await openFolder(folderId, null, "Имя обновлено.");
+    },
+  });
+  el(prefix + "trash").onclick = () => ask({
+    title: "Отправить файл в корзину?", text: item.name, confirm: "В корзину",
+    run: async () => {
+      const result = await mutate(item.id, "trash");
+      close();
+      const originalAccount = account?.id;
+      await openFolder(folderId, null, "Файл в корзине.");
+      if (result.emptyFolder && account?.id === originalAccount) offerFolderTrash(result.emptyFolder);
+    },
+  });
+}
+
+function closePhotoInfo() {
+  if (!photoInfo.hidden) ++detailRequest;
+  photoInfo.hidden = true;
+  el("photo-details").setAttribute("aria-expanded", "false");
+}
+
+async function showPhotoInfo() {
+  if (!photoInfo.hidden) {
+    closePhotoInfo();
+    return;
+  }
+  const photo = photos[photoIndex];
+  if (!photo) return;
+  const run = ++detailRequest;
+  photoInfo.hidden = false;
+  el("photo-details").setAttribute("aria-expanded", "true");
+  el("photo-info-status").textContent = "Загружаю сведения…";
+  el("photo-metadata").replaceChildren();
+  el("photo-rename").hidden = true;
+  el("photo-trash").hidden = true;
+  try {
+    const item = await api(`file/${encodeURIComponent(photo.id)}`);
+    if (run !== detailRequest || !viewer.open || photoInfo.hidden) return;
+    renderFileInfo(item, "photo-", () => viewer.close());
+    el("photo-info-status").textContent = "";
+  } catch (error) {
+    if (run !== detailRequest || !viewer.open || photoInfo.hidden) return;
+    if (error.status === 409 && await syncAccount()) return;
+    el("photo-info-status").textContent = error.message;
+  }
+}
+
+function setZoom(scale, x, y) {
+  const width = photoStage.clientWidth;
+  const height = photoStage.clientHeight;
+  const fit = Math.min(width / photoImage.naturalWidth, height / photoImage.naturalHeight);
+  const imageWidth = fit * photoImage.naturalWidth || width;
+  const imageHeight = fit * photoImage.naturalHeight || height;
+  const maxX = Math.max(0, (imageWidth * scale - width) / 2);
+  const maxY = Math.max(0, (imageHeight * scale - height) / 2);
+  zoom = { scale, x: Math.max(-maxX, Math.min(maxX, x)), y: Math.max(-maxY, Math.min(maxY, y)) };
+  photoImage.style.transform = `translate(${zoom.x}px, ${zoom.y}px) scale(${zoom.scale})`;
+}
+
+function pinchGeometry() {
+  const [first, second] = pointers.values();
+  const stage = photoStage.getBoundingClientRect();
+  return {
+    distance: Math.hypot(second.x - first.x, second.y - first.y),
+    x: (first.x + second.x) / 2 - stage.left - stage.width / 2,
+    y: (first.y + second.y) / 2 - stage.top - stage.height / 2,
+  };
 }
 
 function mutate(id, operation, body) {
@@ -510,16 +611,19 @@ async function syncAccount(initial = false) {
 el("close-photo").onclick = () => viewer.close();
 el("previous-photo").onclick = () => movePhoto(-1);
 el("next-photo").onclick = () => movePhoto(1);
-el("photo-details").onclick = () => {
-  const photo = photos[photoIndex];
-  viewer.close();
-  if (photo) openFile(photo.id);
-};
+el("photo-details").onclick = showPhotoInfo;
+el("photo-details").setAttribute("aria-expanded", "false");
+el("photo-details").setAttribute("aria-controls", "photo-info");
+el("close-photo-info").onclick = closePhotoInfo;
 viewer.addEventListener("close", () => {
   if (viewer.open) return;
   clearPhoto();
-  swipe = null;
   if (el("crumbs").childElementCount <= 1) tg?.BackButton?.hide();
+});
+viewer.addEventListener("cancel", (event) => {
+  if (photoInfo.hidden) return;
+  event.preventDefault();
+  closePhotoInfo();
 });
 viewer.addEventListener("keydown", (event) => {
   if (event.key === "ArrowLeft" || event.key === "ArrowRight") {
@@ -528,26 +632,54 @@ viewer.addEventListener("keydown", (event) => {
   }
 });
 photoStage.addEventListener("pointerdown", (event) => {
-  if (!event.isPrimary || event.button !== 0) return;
-  swipe = { id: event.pointerId, x: event.clientX, y: event.clientY };
+  if (event.button !== 0 || photoInfo.contains(event.target) || pointers.size >= 2) return;
+  const point = { x: event.clientX, y: event.clientY };
+  pointers.set(event.pointerId, point);
   photoStage.setPointerCapture(event.pointerId);
+  if (pointers.size === 2) {
+    pinch = { ...pinchGeometry(), zoom };
+    swipe = null;
+  } else if (zoom.scale === 1) {
+    swipe = { id: event.pointerId, ...point };
+  }
 });
-photoStage.addEventListener("pointercancel", () => { swipe = null; });
-photoStage.addEventListener("pointerup", (event) => {
+photoStage.addEventListener("pointermove", (event) => {
+  const previous = pointers.get(event.pointerId);
+  if (!previous) return;
+  const point = { x: event.clientX, y: event.clientY };
+  pointers.set(event.pointerId, point);
+  if (pinch?.distance) {
+    const current = pinchGeometry();
+    const scale = Math.min(4, Math.max(1, pinch.zoom.scale * current.distance / pinch.distance));
+    const ratio = scale / pinch.zoom.scale;
+    setZoom(scale, current.x - (pinch.x - pinch.zoom.x) * ratio,
+      current.y - (pinch.y - pinch.zoom.y) * ratio);
+  } else if (zoom.scale > 1) {
+    setZoom(zoom.scale, zoom.x + point.x - previous.x, zoom.y + point.y - previous.y);
+  }
+});
+function endPhotoGesture(event) {
+  if (!pointers.delete(event.pointerId)) return;
+  pinch = null;
   if (swipe?.id !== event.pointerId) return;
   const dx = event.clientX - swipe.x;
   const dy = event.clientY - swipe.y;
   swipe = null;
-  if (Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(dy) * 1.3) movePhoto(dx < 0 ? 1 : -1);
-});
+  if (event.type === "pointerup" && Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(dy) * 1.3) {
+    movePhoto(dx < 0 ? 1 : -1);
+  }
+}
+photoStage.addEventListener("pointerup", endPhotoGesture);
+photoStage.addEventListener("pointercancel", endPhotoGesture);
+photoStage.addEventListener("lostpointercapture", endPhotoGesture);
+photoImage.addEventListener("load", () => setZoom(zoom.scale, zoom.x, zoom.y));
 
 el("close-folder-link").onclick = () => folderLink.close();
 el("copy-folder-link").onclick = async () => {
   const field = el("folder-url");
-  try {
-    await navigator.clipboard.writeText(field.value);
+  if (await copyLink(field.value)) {
     el("folder-link-status").textContent = "Ссылка скопирована.";
-  } catch {
+  } else {
     field.focus();
     field.select();
     el("folder-link-status").textContent = "Ссылка выделена. Скопируйте её через меню телефона.";
@@ -596,6 +728,7 @@ async function start() {
   tg?.BackButton?.onClick(() => {
     if (prompt.open) prompt.close();
     else if (folderLink.open) folderLink.close();
+    else if (viewer.open && !photoInfo.hidden) closePhotoInfo();
     else if (viewer.open) viewer.close();
     else if (details.open) details.close();
     else [...el("crumbs").querySelectorAll("button")].at(-1)?.click();
