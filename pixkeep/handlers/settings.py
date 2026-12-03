@@ -14,6 +14,7 @@ from aiogram.types import (
 from pixkeep import db, scheduler, texts
 from pixkeep.drive import with_drive
 from pixkeep.drive_utils import ensure_folder, get_file_meta, list_folders
+from pixkeep.handlers import menu
 from pixkeep.runtime import Flow
 
 router = Router(name="settings")
@@ -108,6 +109,7 @@ async def _settings_markup(uid: int, s: dict) -> InlineKeyboardMarkup:
 
 
 @router.message(Command("settings"))
+@router.message(F.text == menu.SETTINGS)
 async def settings_cmd(message: Message):
     if not await db.get_active_account(message.from_user.id):
         await message.answer("Сначала подключи Google Drive командой /start.")

@@ -51,7 +51,6 @@ def build_dispatcher() -> Dispatcher:
 
 BOT_COMMANDS = [
     BotCommand(command="start", description="Подключить Диск / статус"),
-    BotCommand(command="uploads", description="Мои загрузки: ссылки и удаление"),
     BotCommand(command="accounts", description="Аккаунты: список и переключение"),
     BotCommand(command="settings", description="Настройки очистки и переименования"),
     BotCommand(command="logout", description="Отключить все аккаунты"),

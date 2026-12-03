@@ -15,7 +15,7 @@ from aiogram.types import (
 from pixkeep import VERSION, db, texts
 from pixkeep.config import config
 from pixkeep.drive import account_quota
-from pixkeep.handlers.history import UPLOADS_KEYBOARD
+from pixkeep.handlers import menu
 from pixkeep.oauth import build_auth_url
 from pixkeep.runtime import get_chat_lock
 
@@ -54,6 +54,7 @@ async def _accounts_view(uid: int) -> tuple[str, InlineKeyboardMarkup] | None:
 
 
 @router.message(CommandStart())
+@router.message(F.text == menu.START)
 async def start(message: Message):
     uid = message.from_user.id
     accounts = await db.list_accounts(uid)
@@ -80,7 +81,7 @@ async def start(message: Message):
             "/logout — отключить все аккаунты.",
             reply_markup=kb,
         )
-        await message.answer("Меню внизу 👇", reply_markup=UPLOADS_KEYBOARD)
+        await message.answer("Меню внизу 👇", reply_markup=menu.KEYBOARD)
         return
 
     kb = InlineKeyboardMarkup(inline_keyboard=[
@@ -97,9 +98,11 @@ async def start(message: Message):
         "переключаться между ними через /accounts.",
         reply_markup=kb,
     )
+    await message.answer("Меню внизу 👇", reply_markup=menu.KEYBOARD)
 
 
 @router.message(Command("accounts"))
+@router.message(F.text == menu.ACCOUNTS)
 async def accounts_cmd(message: Message):
     view = await _accounts_view(message.from_user.id)
     if not view:
@@ -130,8 +133,34 @@ async def logout(message: Message):
     await message.answer(
         "Отключил все твои Google-аккаунты. Чтобы подключить снова — /start.\n"
         "Токены удалены из базы. Доступ приложения можно также отозвать вручную "
-        "на странице myaccount.google.com/permissions."
+        "на странице myaccount.google.com/permissions.",
+        reply_markup=menu.KEYBOARD,
     )
+
+
+@router.message(F.text == menu.LOGOUT)
+async def logout_button(message: Message):
+    keyboard = InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="Отключить", callback_data="logout:confirm"),
+        InlineKeyboardButton(text="Отмена", callback_data="logout:cancel"),
+    ]])
+    await message.answer("Отключить все Google-аккаунты и удалить историю загрузок?", reply_markup=keyboard)
+
+
+@router.callback_query(F.data.in_({"logout:confirm", "logout:cancel"}))
+async def on_logout(cq: CallbackQuery):
+    await cq.answer()
+    if cq.data == "logout:confirm":
+        # Keep confirmation in a private chat so nobody else can use the prompt.
+        if cq.message.chat.type != "private":
+            await cq.message.edit_text("Для выхода открой личный чат с ботом.")
+            return
+        # Callback messages are authored by the bot, so use the clicker's ID.
+        async with get_chat_lock(cq.from_user.id):
+            await db.remove_all_accounts(cq.from_user.id)
+        await cq.message.edit_text("Google-аккаунты отключены, история удалена. Чтобы подключиться снова, нажми Start.")
+    else:
+        await cq.message.edit_text("Выход отменён.")
 
 
 HELP_TEXT = (
@@ -150,13 +179,15 @@ HELP_TEXT = (
 
 
 @router.message(Command("help"))
+@router.message(F.text == menu.HELP)
 async def help_cmd(message: Message):
-    await message.answer(HELP_TEXT)
+    await message.answer(HELP_TEXT, reply_markup=menu.KEYBOARD)
 
 
 @router.message(Command("version"))
+@router.message(F.text == menu.VERSION)
 async def version_cmd(message: Message):
     """Diagnostic: confirms which code is actually running on the server,
     since a stale deploy is indistinguishable from a code bug otherwise."""
-    await message.answer(f"PixKeep v{VERSION}")
+    await message.answer(f"PixKeep v{VERSION}", reply_markup=menu.KEYBOARD)
 

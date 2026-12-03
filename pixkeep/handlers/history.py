@@ -18,9 +18,7 @@ from aiogram.types import (
     FSInputFile,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
-    KeyboardButton,
     Message,
-    ReplyKeyboardMarkup,
 )
 
 from pixkeep import db, texts
@@ -39,16 +37,10 @@ from pixkeep.drive_utils import (
     trash_file,
     upload_file,
 )
+from pixkeep.handlers import menu
 from pixkeep.runtime import LOCAL_TZ, Flow, bot
 
 router = Router(name="history")
-
-UPLOADS_BUTTON = "📂 Мои загрузки"
-UPLOADS_KEYBOARD = ReplyKeyboardMarkup(
-    keyboard=[[KeyboardButton(text=UPLOADS_BUTTON)]],
-    resize_keyboard=True, is_persistent=True,
-)
-
 
 def _real(files: list[dict]) -> list[dict]:
     """History entries without the service txt list."""
@@ -127,9 +119,9 @@ async def uploads_cmd(message: Message):
     await _send_uploads(message)
 
 
-@router.message(F.text == UPLOADS_BUTTON)
-async def uploads_button(message: Message):
-    await _send_uploads(message)
+@router.message(F.text == "📂 Мои загрузки")
+async def replace_legacy_keyboard(message: Message):
+    await message.answer("Меню обновлено. История загрузок доступна по /uploads.", reply_markup=menu.KEYBOARD)
 
 
 @router.callback_query(F.data == "uplist")

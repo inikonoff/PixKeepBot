@@ -10,6 +10,8 @@ from aiogram.types import Chat, Message, Update, User
 
 import main
 from pixkeep import db
+from pixkeep.handlers import menu
+from pixkeep.runtime import Flow
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 DB_FUNCS = {name for name in dir(db) if asyncio.iscoroutinefunction(getattr(db, name))
@@ -39,7 +41,7 @@ def dp():
 
 def test_dispatcher_has_all_routers(dp):
     assert [r.name for r in dp.sub_routers] == ["start", "settings", "history", "queue", "intake"]
-    assert sum(len(r.message.handlers) + len(r.callback_query.handlers) for r in dp.sub_routers) == 38
+    assert sum(len(r.message.handlers) + len(r.callback_query.handlers) for r in dp.sub_routers) == 45
 
 
 class _NoNetworkBot:
@@ -65,3 +67,51 @@ def test_non_admin_is_ignored_silently(dp):
 def test_admin_reaches_handlers(dp):
     with pytest.raises(AssertionError, match="SendMessage"):
         asyncio.run(dp.feed_update(_NoNetworkBot(), _update(1, "/version")))
+
+
+
+def test_persistent_menu_routes_all_six_buttons_while_waiting_for_folder(dp, monkeypatch):
+    class RecordingBot(_NoNetworkBot):
+        def __init__(self):
+            self.sent = []
+
+        async def __call__(self, method, request_timeout=None):
+            self.sent.append(method)
+
+    async def no_accounts(_uid):
+        return []
+
+    async def no_active_account(_uid):
+        return None
+
+    monkeypatch.setattr(db, "list_accounts", no_accounts)
+    monkeypatch.setattr(db, "get_active_account", no_active_account)
+    expected = [
+        (menu.START, "Привет!"),
+        (menu.ACCOUNTS, "Нет подключённых аккаунтов."),
+        (menu.SETTINGS, "Сначала подключи Google Drive"),
+        (menu.LOGOUT, "Отключить все Google-аккаунты"),
+        (menu.HELP, "PixKeep — загружаю"),
+        (menu.VERSION, "PixKeep v"),
+    ]
+
+    async def go():
+        bot = RecordingBot()
+        state = dp.fsm.get_context(bot=bot, chat_id=1, user_id=1)
+        await state.set_state(Flow.waiting_folder_name)
+        try:
+            for label, reply in expected:
+                bot.sent.clear()
+                await dp.feed_update(bot, _update(1, label))
+                assert any(method.text.startswith(reply) for method in bot.sent)
+                assert await state.get_state() == Flow.waiting_folder_name.state
+            assert [[key.text for key in row] for row in bot.sent[-1].reply_markup.keyboard] == [
+                [label for label, _ in expected[:3]], [label for label, _ in expected[3:]]
+            ]
+            bot.sent.clear()
+            await dp.feed_update(bot, _update(1, "📂 Мои загрузки"))
+            assert bot.sent[-1].reply_markup == menu.KEYBOARD
+        finally:
+            await state.clear()
+
+    asyncio.run(go())
