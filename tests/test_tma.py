@@ -299,3 +299,34 @@ def test_calendar_grouping_uses_all_folder_pages_and_keeps_file_timestamps(world
             assert (await more.json())["folderGroups"] == []
 
     asyncio.run(go())
+
+
+def test_folder_sharing_requires_owned_folder_and_updates_history(world, monkeypatch):
+    active, _, records, histories, _ = world
+    histories[1][0]["shared"] = False
+    calls = []
+
+    async def publish(_session, account_id, folder_id):
+        calls.append((account_id, folder_id))
+        return drive_utils.folder_url(folder_id)
+
+    monkeypatch.setattr(drive_utils, "publish_and_get_url", publish)
+
+    async def go():
+        async with app_client() as client:
+            first = await sign_in(client, 1, 11)
+            second = await sign_in(client, 2, 22)
+            records[11]["foreign"] = {"id": "foreign", "name": "Shared", "mimeType": tma.FOLDER,
+                                      "ownedByMe": False}
+            for item in ("root", "photo-11", "foreign"):
+                assert (await client.post(f"/api/tma/folder/{item}/share", headers=first)).status == 404
+            assert (await client.post("/api/tma/folder/folder-11/share", headers=second)).status == 404
+            response = await client.post("/api/tma/folder/folder-11/share", headers=first)
+            assert response.status == 200
+            assert (await response.json())["url"] == "https://drive.google.com/drive/folders/folder-11"
+            assert histories[1][0]["shared"] is True
+            active[1] = 12
+            assert (await client.post("/api/tma/folder/folder-11/share", headers=first)).status == 409
+            assert calls == [(11, "folder-11")]
+
+    asyncio.run(go())

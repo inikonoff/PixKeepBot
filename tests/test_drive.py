@@ -74,6 +74,7 @@ class FakeDrive:
         return web.json_response({"id": fid})
 
     async def permissions(self, request):
+        assert await request.json() == {"type": "anyone", "role": "reader"}
         self.public.add(request.match_info["fid"])
         return web.json_response({"id": "p1"})
 

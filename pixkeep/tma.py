@@ -253,6 +253,24 @@ async def folder(request):
                               "nextPageToken": page.get("nextPageToken")})
 
 
+async def share_folder(request):
+    uid = request[USER_ID]
+    folder_id = request.match_info["id"]
+    if folder_id == "root":
+        raise web.HTTPNotFound(reason="Для этого раздела нет ссылки.")
+    async with get_chat_lock(uid):
+        account = await active_account(request)
+        async with DriveClient(account) as drive:
+            item = await get_item(drive, folder_id)
+            if item["mimeType"] != FOLDER:
+                raise web.HTTPNotFound(reason="Папка недоступна.")
+            link = await drive.call(lambda session, token: drive_utils.publish_and_get_url(session, token, folder_id))
+        for row in await db.list_uploads_by_folder(uid, folder_id):
+            if row["account_id"] == account["id"] and not row.get("shared"):
+                await db.update_upload(uid, row["id"], shared=True)
+    return web.json_response({"url": link})
+
+
 async def file_details(request):
     account = await active_account(request)
     async with DriveClient(account) as drive:
@@ -382,6 +400,7 @@ def register(app):
     api.router.add_post("/login", login)
     api.router.add_get("/session", session_info)
     api.router.add_get("/folder/{id}", folder)
+    api.router.add_post("/folder/{id}/share", share_folder)
     api.router.add_get("/file/{id}", file_details)
     api.router.add_get(r"/file/{id}/{kind:thumbnail|preview}", image)
     api.router.add_post(r"/item/{id}/{action:rename|trash|empty-trash}", mutate)

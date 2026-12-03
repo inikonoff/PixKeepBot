@@ -5,6 +5,7 @@ const el = (id) => document.getElementById(id);
 const items = el("items");
 const details = el("details");
 const prompt = el("prompt");
+const folderLink = el("folder-link");
 const viewer = el("photo-viewer");
 const photoStage = el("photo-stage");
 const photoImage = el("photo-image");
@@ -178,8 +179,32 @@ function breadcrumb(crumbs) {
     if (current) entry.setAttribute("aria-current", "page");
     el("crumbs").append(entry);
   });
+  const share = el("share-folder");
+  const current = crumbs.at(-1);
+  share.hidden = !current || current.id === "root";
+  share.onclick = share.hidden ? null : () => shareFolder(current.id);
   if (crumbs.length > 1) tg?.BackButton?.show();
   else tg?.BackButton?.hide();
+}
+
+async function shareFolder(id) {
+  const share = el("share-folder");
+  const currentAccount = account?.id;
+  share.disabled = true;
+  try {
+    const result = await api(`folder/${encodeURIComponent(id)}/share`, { method: "POST" });
+    if (folderId !== id || account?.id !== currentAccount) return;
+    el("folder-url").value = result.url;
+    el("open-folder-link").href = result.url;
+    el("folder-link-status").textContent = "";
+    if (!folderLink.open) folderLink.showModal();
+  } catch (error) {
+    if (folderId !== id || account?.id !== currentAccount) return;
+    if (error.status === 409 && await syncAccount()) return;
+    notice(error.message, () => shareFolder(id));
+  } finally {
+    share.disabled = false;
+  }
 }
 
 function catalogGroup(label) {
@@ -194,6 +219,8 @@ async function openFolder(id, page = null, message = "") {
   const run = ++navigation;
   if (!page) {
     if (viewer.open) viewer.close();
+    if (folderLink.open) folderLink.close();
+    el("share-folder").hidden = true;
     photos = [];
     thumbnails.clear();
     folderId = id;
@@ -435,6 +462,7 @@ async function syncAccount(initial = false) {
     thumbnails.clear();
     if (viewer.open) viewer.close();
     if (prompt.open) prompt.close();
+    if (folderLink.open) folderLink.close();
     if (details.open) details.close();
     forgetImages(items);
     items.replaceChildren();
@@ -454,6 +482,7 @@ async function syncAccount(initial = false) {
       forgetImages(items);
       items.replaceChildren();
       if (prompt.open) prompt.close();
+      if (folderLink.open) folderLink.close();
       if (details.open) details.close();
       breadcrumb([]);
       el("account").textContent = "";
@@ -501,6 +530,18 @@ photoStage.addEventListener("pointerup", (event) => {
   if (Math.abs(dx) > 40 && Math.abs(dx) > Math.abs(dy) * 1.3) movePhoto(dx < 0 ? 1 : -1);
 });
 
+el("close-folder-link").onclick = () => folderLink.close();
+el("copy-folder-link").onclick = async () => {
+  const field = el("folder-url");
+  try {
+    await navigator.clipboard.writeText(field.value);
+    el("folder-link-status").textContent = "Ссылка скопирована.";
+  } catch {
+    field.focus();
+    field.select();
+    el("folder-link-status").textContent = "Ссылка выделена. Скопируйте её через меню телефона.";
+  }
+};
 el("grid").onclick = () => setView("grid");
 el("list").onclick = () => setView("list");
 el("more").onclick = () => openFolder(folderId, nextPage);
@@ -543,6 +584,7 @@ async function start() {
   tg?.onEvent("activated", () => syncAccount());
   tg?.BackButton?.onClick(() => {
     if (prompt.open) prompt.close();
+    else if (folderLink.open) folderLink.close();
     else if (viewer.open) viewer.close();
     else if (details.open) details.close();
     else [...el("crumbs").querySelectorAll("button")].at(-1)?.click();
