@@ -6,6 +6,7 @@ const items = el("items");
 const details = el("details");
 const prompt = el("prompt");
 const dateFormat = new Intl.DateTimeFormat("ru", { dateStyle: "medium" });
+const dateTimeFormat = new Intl.DateTimeFormat("ru", { dateStyle: "medium", timeStyle: "short" });
 const urls = new Map();
 const observer = new IntersectionObserver((entries) => {
   for (const entry of entries) {
@@ -148,6 +149,14 @@ function breadcrumb(crumbs) {
   else tg?.BackButton?.hide();
 }
 
+function catalogGroup(label) {
+  const section = node("section", "", "catalog-group");
+  const heading = node("h2", label, "group-heading");
+  const content = node("div", "", "group-items");
+  section.append(heading, content);
+  return section;
+}
+
 async function openFolder(id, page = null, message = "") {
   const run = ++navigation;
   if (!page) {
@@ -160,14 +169,29 @@ async function openFolder(id, page = null, message = "") {
   el("more").disabled = true;
   notice("Загружаю папку…");
   try {
-    const query = page ? `?page=${encodeURIComponent(page)}` : "";
+    const query = `?grouped=1${page ? `&page=${encodeURIComponent(page)}` : ""}`;
     const result = await api(`folder/${encodeURIComponent(id)}${query}`);
     if (run !== navigation) return;
-    if (!page) breadcrumb(result.breadcrumbs);
-    items.append(...result.items.map(tile));
+    if (!page) {
+      breadcrumb(result.breadcrumbs);
+      for (const group of result.folderGroups || []) {
+        const section = catalogGroup(group.label);
+        section.lastElementChild.append(...group.items.map(tile));
+        items.append(section);
+      }
+    }
+    if (result.items.length) {
+      let section = el("catalog-files");
+      if (!section) {
+        section = catalogGroup("Файлы");
+        section.id = "catalog-files";
+        items.append(section);
+      }
+      section.lastElementChild.append(...result.items.map(tile));
+    }
     nextPage = result.nextPageToken;
     el("more").hidden = !nextPage;
-    notice(items.childElementCount ? message : [message, "Папка пуста."].filter(Boolean).join(" "));
+    notice(items.childElementCount || nextPage ? message : [message, "Папка пуста."].filter(Boolean).join(" "));
   } catch (error) {
     if (run !== navigation) return;
     if (error.status === 409 && await syncAccount()) return;
@@ -193,9 +217,10 @@ async function openFile(id) {
     if (kinds.length) preview.append(makeImage(item, kinds));
     const metadata = el("metadata");
     metadata.replaceChildren();
+    const timestamp = item.modifiedTime || item.createdTime;
     const fields = [
       ["Тип", item.mimeType], ["Размер", size(item.size)],
-      ["Изменён", item.modifiedTime && dateFormat.format(new Date(item.modifiedTime))],
+      [item.modifiedTime ? "Изменён" : "Создан", timestamp && dateTimeFormat.format(new Date(timestamp))],
     ];
     for (const [label, value] of fields) {
       if (value) metadata.append(node("dt", label), node("dd", value));

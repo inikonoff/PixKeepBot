@@ -5,6 +5,7 @@ import json
 import logging
 import re
 import time
+from datetime import date
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
@@ -24,7 +25,12 @@ INIT_SECONDS = 600
 FOLDER = "application/vnd.google-apps.folder"
 ROOT = {"id": "root", "name": "Папки PixKeep", "mimeType": FOLDER}
 ID = re.compile(r"[A-Za-z0-9_-]{1,256}")
-FIELDS = "id,name,mimeType,size,modifiedTime,parents,ownedByMe,trashed,thumbnailLink,capabilities(canRename,canTrash)"
+FIELDS = "id,name,mimeType,size,createdTime,modifiedTime,parents,ownedByMe,trashed,thumbnailLink,capabilities(canRename,canTrash)"
+FOLDER_DATE = re.compile(r"(\d{2})\.(\d{2})(?:\.(\d{4}|\d{2}))?", re.ASCII)
+MONTHS = (
+    "Январь", "Февраль", "Март", "Апрель", "Май", "Июнь",
+    "Июль", "Август", "Сентябрь", "Октябрь", "Ноябрь", "Декабрь",
+)
 IMAGE_TYPES = {"image/jpeg", "image/png", "image/gif", "image/webp", "image/avif"}
 
 
@@ -149,37 +155,85 @@ def public_item(item):
     return {
         "id": item["id"], "name": item["name"], "type": "folder" if mime == FOLDER else "file",
         "mimeType": mime, "size": int(item["size"]) if item.get("size") else None,
-        "modifiedTime": item.get("modifiedTime"), "thumbnail": bool(item.get("thumbnailLink")),
+        "createdTime": item.get("createdTime"), "modifiedTime": item.get("modifiedTime"),
+        "thumbnail": bool(item.get("thumbnailLink")),
         "preview": mime in IMAGE_TYPES and int(item.get("size") or 0) <= 12 * 1024**2,
         "canRename": bool(item.get("capabilities", {}).get("canRename")),
         "canTrash": bool(item.get("capabilities", {}).get("canTrash")),
     }
 
 
-async def children(drive, folder_id, page=None):
+async def children(drive, folder_id, page=None, *, folders=None):
     params = {"q": f"'{checked_id(folder_id)}' in parents and trashed=false and 'me' in owners",
               "fields": f"nextPageToken,files({FIELDS})", "pageSize": 50, "orderBy": "folder,name_natural"}
+    if folders is not None:
+        operator = "=" if folders else "!="
+        params["q"] += f" and mimeType{operator}'{FOLDER}'"
+        if folders:
+            params["pageSize"] = 1000
     if page:
         params["pageToken"] = page
     return await drive_json(drive, "files", params)
 
 
+def group_folders(folders):
+    dated = {}
+    named = []
+    for item in folders:
+        match = FOLDER_DATE.fullmatch(item["name"])
+        if match:
+            day, month = map(int, match.groups()[:2])
+            year_text = match[3]
+            year = int(year_text) if year_text else 0
+            if year_text and len(year_text) == 2:
+                year += 2000
+            try:
+                date(year if year_text else 2000, month, day)
+            except ValueError:
+                pass
+            else:
+                dated.setdefault((year, month), []).append((day, item))
+                continue
+        named.append(item)
+    groups = [
+        {"label": f"{MONTHS[month - 1]} {year}" if year else MONTHS[month - 1],
+         "items": [item for _, item in sorted(rows, key=lambda entry: entry[0])]}
+        for (year, month), rows in sorted(dated.items(), reverse=True)
+    ]
+    if named:
+        groups.append({"label": "Другие папки", "items": named})
+    return groups
+
+
+async def all_folder_groups(drive, folder_id):
+    folders = []
+    page_token = None
+    while True:
+        page = await children(drive, folder_id, page_token, folders=True)
+        folders.extend(public_item(row) for row in page.get("files", []) if row.get("ownedByMe"))
+        page_token = page.get("nextPageToken")
+        if not page_token:
+            return group_folders(folders)
+
+
 async def folder(request):
     account = await active_account(request)
     item_id = request.match_info["id"]
+    page_token = request.query.get("page")
+    grouped = request.query.get("grouped") == "1"
     async with DriveClient(account) as drive:
         # drive.file can list accessible children of root without access to root's metadata.
         item = ROOT if item_id == "root" else await get_item(drive, item_id)
         if item["mimeType"] != FOLDER:
             raise web.HTTPNotFound(reason="Папка недоступна.")
         try:
-            page = await children(drive, item_id, request.query.get("page"))
+            page = await children(drive, item_id, page_token, folders=False if grouped else None)
         except RuntimeError as exc:
-            if request.query.get("page") and str(exc).startswith("Google API 400:"):
+            if page_token and str(exc).startswith("Google API 400:"):
                 raise web.HTTPConflict(reason="Список изменился. Обновите папку.")
             raise
         crumbs = [{"id": item_id, "name": item["name"]}]
-        if item_id != "root" and not request.query.get("page"):
+        if item_id != "root" and not page_token:
             parent_ids = item.get("parents", [])
             seen = {item_id, "root"}
             while parent_ids and parent_ids[0] not in seen and len(crumbs) < 32:
@@ -192,7 +246,8 @@ async def folder(request):
                 if parent_ids:
                     crumbs.insert(0, {"id": parent["id"], "name": parent["name"]})
             crumbs.insert(0, {"id": ROOT["id"], "name": ROOT["name"]})
-    return web.json_response({"folderId": item_id, "breadcrumbs": crumbs,
+        groups = await all_folder_groups(drive, item_id) if grouped and not page_token else []
+    return web.json_response({"folderId": item_id, "breadcrumbs": crumbs, "folderGroups": groups,
                               "items": [public_item(row) for row in page.get("files", []) if row.get("ownedByMe")],
                               "nextPageToken": page.get("nextPageToken")})
 

@@ -254,3 +254,47 @@ def test_root_and_parent_folder_load_without_permission_to_read_root_metadata(wo
             assert [crumb["id"] for crumb in (await nested.json())["breadcrumbs"]] == ["root", "folder-11"]
 
     asyncio.run(go())
+
+
+
+def test_calendar_grouping_uses_all_folder_pages_and_keeps_file_timestamps(world, monkeypatch):
+    original_drive_json = tma.drive_json
+
+    def subfolder(name):
+        return {"id": name.replace(".", "-"), "name": name, "mimeType": tma.FOLDER, "ownedByMe": True}
+
+    async def drive_json(drive, path, params):
+        query = params.get("q", "")
+        if f"mimeType='{tma.FOLDER}'" in query:
+            if params.get("pageToken") == "folders-2":
+                return {"files": [subfolder(name) for name in ("01.09.2026", "03.09", "01.09")]}
+            return {"nextPageToken": "folders-2", "files": [
+                subfolder(name) for name in ("Альбом", "11.09.26", "03.09.26", "31.09.26", "02.10.26")
+            ]}
+        if f"mimeType!='{tma.FOLDER}'" in query:
+            return {"files": [{"id": "photo", "name": "Фото.jpg", "mimeType": "image/jpeg", "ownedByMe": True,
+                               "createdTime": "2026-09-03T09:24:00Z", "modifiedTime": "2026-09-04T15:31:00Z"}],
+                    "nextPageToken": "files-2"}
+        return await original_drive_json(drive, path, params)
+
+    monkeypatch.setattr(tma, "drive_json", drive_json)
+
+    async def go():
+        async with app_client() as client:
+            headers = await sign_in(client, 1, 11)
+            result = await client.get("/api/tma/folder/root?grouped=1", headers=headers)
+            assert result.status == 200
+            payload = await result.json()
+            assert [(g["label"], [row["name"] for row in g["items"]]) for g in payload["folderGroups"]] == [
+                ("Октябрь 2026", ["02.10.26"]),
+                ("Сентябрь 2026", ["01.09.2026", "03.09.26", "11.09.26"]),
+                ("Сентябрь", ["01.09", "03.09"]),
+                ("Другие папки", ["Альбом", "31.09.26"]),
+            ]
+            assert payload["items"][0]["createdTime"] == "2026-09-03T09:24:00Z"
+            assert payload["items"][0]["modifiedTime"] == "2026-09-04T15:31:00Z"
+            assert payload["nextPageToken"] == "files-2"
+            more = await client.get("/api/tma/folder/root?grouped=1&page=files-2", headers=headers)
+            assert (await more.json())["folderGroups"] == []
+
+    asyncio.run(go())
