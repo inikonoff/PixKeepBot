@@ -49,7 +49,6 @@ def world(monkeypatch):
     records = {}
     for key in accounts:
         records[key] = {
-            "root": {"id": f"root-{key}", "name": "My Drive", "mimeType": tma.FOLDER},
             f"folder-{key}": {"id": f"folder-{key}", "name": "Альбом", "mimeType": tma.FOLDER,
                               "ownedByMe": True, "parents": [f"root-{key}"], "capabilities": {"canTrash": True}},
             f"photo-{key}": {"id": f"photo-{key}", "name": "Фото.jpg", "mimeType": "image/jpeg",
@@ -64,6 +63,8 @@ def world(monkeypatch):
         visible = records[drive.account["id"]]
         if path == "files":
             parent = params["q"].split("'")[1]
+            if parent == "root":
+                parent = f"root-{drive.account['id']}"
             children = [row for row in visible.values() if parent in row.get("parents", [])
                         and not row.get("trashed")]
             if params.get("pageToken") == "next":
@@ -228,5 +229,28 @@ def test_private_thumbnail_is_proxied_with_account_credentials(world, monkeypatc
             photo["thumbnailLink"] = "https://example.test/untrusted"
             assert (await client.get("/api/tma/file/photo-11/thumbnail", headers=authorized)).status == 404
             assert calls == [("https://lh3.googleusercontent.com/test", "Bearer token-11", False)]
+
+    asyncio.run(go())
+
+
+
+def test_root_and_parent_folder_load_without_permission_to_read_root_metadata(world):
+    _, accounts, _, _, _ = world
+    accounts[11]["parent_folder_id"] = None
+
+    async def go():
+        async with app_client() as client:
+            headers = await sign_in(client, 1, 11)
+            session = await (await client.get("/api/tma/session", headers=headers)).json()
+            assert session["account"]["start"] == "root"
+            root_response = await client.get("/api/tma/folder/root", headers=headers)
+            assert root_response.status == 200
+            root = await root_response.json()
+            assert root["breadcrumbs"] == [{"id": "root", "name": "Папки PixKeep"}]
+            assert [item["id"] for item in root["items"]] == ["folder-11"]
+
+            nested = await client.get("/api/tma/folder/folder-11", headers=headers)
+            assert nested.status == 200
+            assert [crumb["id"] for crumb in (await nested.json())["breadcrumbs"]] == ["root", "folder-11"]
 
     asyncio.run(go())

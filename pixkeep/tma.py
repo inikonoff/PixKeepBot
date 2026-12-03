@@ -22,6 +22,7 @@ USER_ID = web.RequestKey("tma_user_id", int)
 SESSION_SECONDS = 3600
 INIT_SECONDS = 600
 FOLDER = "application/vnd.google-apps.folder"
+ROOT = {"id": "root", "name": "Папки PixKeep", "mimeType": FOLDER}
 ID = re.compile(r"[A-Za-z0-9_-]{1,256}")
 FIELDS = "id,name,mimeType,size,modifiedTime,parents,ownedByMe,trashed,thumbnailLink,capabilities(canRename,canTrash)"
 IMAGE_TYPES = {"image/jpeg", "image/png", "image/gif", "image/webp", "image/avif"}
@@ -138,7 +139,7 @@ async def drive_json(drive, path, params):
 
 async def get_item(drive, item_id, *, allow_trashed=False):
     item = await drive_json(drive, f"files/{checked_id(item_id)}", {"fields": FIELDS})
-    if (item.get("trashed") and not allow_trashed) or (item_id != "root" and not item.get("ownedByMe")):
+    if (item.get("trashed") and not allow_trashed) or not item.get("ownedByMe"):
         raise web.HTTPNotFound(reason="Файл или папка недоступны.")
     return item
 
@@ -167,7 +168,8 @@ async def folder(request):
     account = await active_account(request)
     item_id = request.match_info["id"]
     async with DriveClient(account) as drive:
-        item = await get_item(drive, item_id)
+        # drive.file can list accessible children of root without access to root's metadata.
+        item = ROOT if item_id == "root" else await get_item(drive, item_id)
         if item["mimeType"] != FOLDER:
             raise web.HTTPNotFound(reason="Папка недоступна.")
         try:
@@ -176,21 +178,20 @@ async def folder(request):
             if request.query.get("page") and str(exc).startswith("Google API 400:"):
                 raise web.HTTPConflict(reason="Список изменился. Обновите папку.")
             raise
-        crumbs = [{"id": item_id, "name": item["name"] if item_id != "root" else "Папки PixKeep"}]
-        if not request.query.get("page"):
-            parent_ids = item.get("parents", []) if item_id != "root" else []
-            root_id = (await get_item(drive, "root"))["id"] if parent_ids else None
-            seen = {item["id"], root_id}
+        crumbs = [{"id": item_id, "name": item["name"]}]
+        if item_id != "root" and not request.query.get("page"):
+            parent_ids = item.get("parents", [])
+            seen = {item_id, "root"}
             while parent_ids and parent_ids[0] not in seen and len(crumbs) < 32:
                 seen.add(parent_ids[0])
                 try:
                     parent = await get_item(drive, parent_ids[0])
                 except web.HTTPNotFound:
                     break
-                crumbs.insert(0, {"id": parent["id"], "name": parent["name"]})
                 parent_ids = parent.get("parents", [])
-            if item_id != "root":
-                crumbs.insert(0, {"id": "root", "name": "Папки PixKeep"})
+                if parent_ids:
+                    crumbs.insert(0, {"id": parent["id"], "name": parent["name"]})
+            crumbs.insert(0, {"id": ROOT["id"], "name": ROOT["name"]})
     return web.json_response({"folderId": item_id, "breadcrumbs": crumbs,
                               "items": [public_item(row) for row in page.get("files", []) if row.get("ownedByMe")],
                               "nextPageToken": page.get("nextPageToken")})
