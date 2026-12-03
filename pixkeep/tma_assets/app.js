@@ -10,6 +10,8 @@ const viewer = el("photo-viewer");
 const photoStage = el("photo-stage");
 const photoImage = el("photo-image");
 const dateFormat = new Intl.DateTimeFormat("ru", { dateStyle: "medium" });
+const folderDateFormat = new Intl.DateTimeFormat("ru", { day: "2-digit", month: "2-digit", year: "2-digit" });
+const weekdays = ["Вс.", "Пн.", "Вт.", "Ср.", "Чт.", "Пт.", "Сб."];
 const dateTimeFormat = new Intl.DateTimeFormat("ru", { dateStyle: "medium", timeStyle: "short" });
 const urls = new Map();
 const thumbnails = new Map();
@@ -145,6 +147,13 @@ function notice(message, retry) {
   if (retry) target.append(button("Повторить", retry));
 }
 
+function folderCreatedLabel(timestamp) {
+  if (!timestamp) return "";
+  const date = new Date(timestamp);
+  if (Number.isNaN(date.getTime())) return "";
+  return `${folderDateFormat.format(date)} · ${weekdays[date.getDay()]}`;
+}
+
 function tile(item) {
   const row = button("", () => {
     if (item.type === "folder") openFolder(item.id);
@@ -164,7 +173,9 @@ function tile(item) {
   }
   const info = node("span", "", "item-info");
   info.append(node("span", item.name, "item-name"));
-  const meta = [size(item.size), item.modifiedTime && dateFormat.format(new Date(item.modifiedTime))].filter(Boolean);
+  const dateLabel = item.type === "folder" ? folderCreatedLabel(item.createdTime)
+    : item.modifiedTime && dateFormat.format(new Date(item.modifiedTime));
+  const meta = [size(item.size), dateLabel].filter(Boolean);
   if (meta.length) info.append(node("span", meta.join(" · "), "item-meta"));
   row.append(visual, info);
   return row;
