@@ -28,6 +28,25 @@ def test_past_upload_time_moves_to_tomorrow():
     assert scheduler.plan_next(_local(18, 0), "16:35") == _local(16, 35) + timedelta(days=1)
 
 
+def test_random_window_includes_both_endpoints(monkeypatch):
+    monkeypatch.setattr(scheduler.random, "randint", lambda first, last: first)
+    assert scheduler.plan_next(_local(16, 0), "16:50", True) == _local(16, 35)
+    monkeypatch.setattr(scheduler.random, "randint", lambda first, last: last)
+    assert scheduler.plan_next(_local(16, 0), "16:50", True) == _local(17, 5)
+
+
+def test_random_window_only_uses_future_minutes(monkeypatch):
+    monkeypatch.setattr(scheduler.random, "randint", lambda first, last: first)
+    assert scheduler.plan_next(_local(17, 0), "16:50", True) == _local(17, 1)
+    assert scheduler.plan_next(_local(17, 5), "16:50", True) == _local(16, 35) + timedelta(days=1)
+
+
+def test_random_window_crosses_midnight(monkeypatch):
+    monkeypatch.setattr(scheduler.random, "randint", lambda first, last: first)
+    assert scheduler.plan_next(_local(23, 50), "00:05", True) == _local(23, 51)
+    assert scheduler.plan_next(_local(0, 3), "23:55", True) == _local(0, 4)
+
+
 def test_parse_hhmm():
     assert scheduler.parse_hhmm("13:30") == (13, 30)
     assert scheduler.parse_hhmm("9.05") == (9, 5)
@@ -112,7 +131,7 @@ def world(monkeypatch):
         monkeypatch.setattr(db, name, getattr(store, name))
     monkeypatch.setattr(scheduler, "bot", bot)
     monkeypatch.setattr(scheduler, "plan_next",
-                        lambda now, value: now + timedelta(seconds=0.05))
+                        lambda now, value, random_window: now + timedelta(seconds=0.05))
     uploads = []
     fail = {"names": set(), "revoked": False}
 
@@ -192,7 +211,7 @@ def test_links_are_sent_before_all_batches_upload_together(world):
 
 def test_new_batch_moves_updated_queue_total_below_its_confirmation(world, monkeypatch):
     store, bot, _, _ = world
-    monkeypatch.setattr(scheduler, "plan_next", lambda now, value: now + timedelta(hours=1))
+    monkeypatch.setattr(scheduler, "plan_next", lambda now, value, random_window: now + timedelta(hours=1))
 
     async def go():
         await scheduler.enqueue(1, 1, _refs(1, 2), "Trip")
@@ -227,7 +246,7 @@ def test_failed_files_retry_after_first_pass_then_are_dropped(world):
 def test_flush_now_uploads_everything_in_one_go(world, monkeypatch):
     store, bot, uploads, _ = world
     monkeypatch.setattr(scheduler, "plan_next",
-                        lambda now, value: now + timedelta(hours=1))
+                        lambda now, value, random_window: now + timedelta(hours=1))
 
     async def go():
         for i in range(3):
@@ -303,12 +322,12 @@ def test_missing_parent_folder_pauses_the_queue(world):
 def test_editing_time_reschedules_a_waiting_queue(world, monkeypatch):
     store, _, uploads, _ = world
     monkeypatch.setattr(scheduler, "plan_next",
-                        lambda now, value: now + timedelta(hours=1 if value == "16:35" else 2))
+                        lambda now, value, random_window: now + timedelta(hours=1 if value == "16:35" else 2))
 
     async def go():
         await scheduler.enqueue(1, 1, _refs(1, 1), "T")
         before = scheduler._utc(store.state[1]["next_tick_at"])
-        await scheduler.set_upload_time(1, 1, "17:35")
+        await scheduler.set_upload_schedule(1, 1, "17:35")
         after = scheduler._utc(store.state[1]["next_tick_at"])
         assert after - before >= timedelta(hours=1)
         assert uploads == []
@@ -332,3 +351,37 @@ def test_legacy_random_tick_moves_to_selected_time(world):
 
     asyncio.run(go())
     assert uploads == [("Old", ["1.jpg"])]
+
+
+
+def test_window_toggle_replans_once_and_restart_keeps_that_time(world, monkeypatch):
+    store, _, uploads, _ = world
+    plans = []
+
+    def plan(now, value, window):
+        plans.append(window)
+        return now + timedelta(hours=1 if window else 2)
+
+    monkeypatch.setattr(scheduler, "plan_next", plan)
+
+    async def go():
+        await scheduler.enqueue(1, 1, _refs(1, 2), "Trip")
+        initial = store.state[1]["next_tick_at"]
+        settings = await scheduler.set_upload_schedule(1, 1)
+        selected = store.state[1]["next_tick_at"]
+        assert settings["deferred_random_window"] and selected < initial
+        await scheduler.enqueue(1, 1, _refs(3, 2), "Trip")
+        assert store.state[1]["next_tick_at"] == selected
+        task = scheduler._tasks[1]
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await scheduler.resume_all()
+        await asyncio.sleep(0)
+        assert store.state[1]["next_tick_at"] == selected
+        assert plans == [False, True]
+        await scheduler.flush_now(1, 1)
+        await _drain()
+
+    asyncio.run(go())
+    assert uploads == [("Trip", ["1.jpg", "2.jpg"]), ("Trip", ["3.jpg", "4.jpg"])]

@@ -3,6 +3,7 @@ import asyncio
 import contextlib
 import logging
 import os
+import random
 import shutil
 import uuid
 from datetime import datetime, timedelta, timezone
@@ -26,6 +27,7 @@ from pixkeep.pipeline import prepare_batch
 from pixkeep.runtime import LOCAL_TZ, bot, get_chat_lock
 
 MAX_ATTEMPTS = 3
+WINDOW_RADIUS = timedelta(minutes=15)
 
 
 def parse_hhmm(value: str | None) -> tuple[int, int] | None:
@@ -36,13 +38,26 @@ def parse_hhmm(value: str | None) -> tuple[int, int] | None:
     return (h, m) if 0 <= h < 24 and 0 <= m < 60 else None
 
 
-def plan_next(now: datetime, upload_time: str) -> datetime:
+def plan_next(now: datetime, upload_time: str, random_window: bool = False) -> datetime:
     hour, minute = parse_hhmm(upload_time)
     local = now.astimezone(LOCAL_TZ)
-    when = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
-    if when <= local:
-        when += timedelta(days=1)
-    return when.astimezone(timezone.utc)
+    center = local.replace(hour=hour, minute=minute, second=0, microsecond=0)
+    if not random_window:
+        if center <= local:
+            center += timedelta(days=1)
+        return center.astimezone(timezone.utc)
+
+    first_future_minute = local.replace(second=0, microsecond=0) + timedelta(minutes=1)
+    previous_center = center - timedelta(days=1)
+    # A window can cross midnight and still have minutes left from yesterday.
+    if previous_center + WINDOW_RADIUS >= first_future_minute:
+        center = previous_center
+    elif center + WINDOW_RADIUS < first_future_minute:
+        center += timedelta(days=1)
+    start = max(center - WINDOW_RADIUS, first_future_minute)
+    last = center + WINDOW_RADIUS
+    offset = random.randint(0, (last - start) // timedelta(minutes=1))
+    return (start + timedelta(minutes=offset)).astimezone(timezone.utc)
 
 
 _tasks: dict[int, asyncio.Task] = {}
@@ -108,23 +123,35 @@ async def enqueue(telegram_id: int, chat_id: int, refs: list[MediaRef], folder_n
     ensure_running(telegram_id)
     state = await db.get_queue_state(telegram_id) or {}
     if not state.get("paused") and (not state.get("next_tick_at") or not state.get("flush")):
-        await _schedule(telegram_id, chat_id, upload_time)
+        await _schedule(telegram_id, chat_id, upload_time, settings["deferred_random_window"])
     await bot.send_message(chat_id, texts.queue_added(len(refs), folder_name, link), parse_mode="HTML",
                            link_preview_options=LinkPreviewOptions(is_disabled=True))
     await refresh_status(telegram_id, chat_id, resend=True)
 
 
-async def set_upload_time(telegram_id: int, chat_id: int, upload_time: str) -> None:
+async def set_upload_schedule(telegram_id: int, chat_id: int, upload_time: str | None = None) -> dict:
+    """Set the anchor time or toggle its random window, and replan waiting files."""
     async with get_chat_lock(chat_id):
-        await db.set_setting(telegram_id, "deferred_deadline", upload_time)
+        settings = await db.get_settings(telegram_id)
+        if upload_time is None:
+            field = "deferred_random_window"
+            value = not settings[field]
+        else:
+            field = "deferred_deadline"
+            value = upload_time
+        if value == settings[field]:
+            return settings
+        await db.set_setting(telegram_id, field, value)
+        settings[field] = value
         entries = await db.queue_list(telegram_id)
-        if entries:
+        if entries and parse_hhmm(settings["deferred_deadline"]):
             state = await db.get_queue_state(telegram_id) or {}
             queue_chat = state.get("chat_id") or entries[0]["chat_id"]
-            await _schedule(telegram_id, queue_chat, upload_time)
+            await _schedule(telegram_id, queue_chat, settings["deferred_deadline"], settings["deferred_random_window"])
             ensure_running(telegram_id)
             _wake[telegram_id].set()
             await refresh_status(telegram_id, queue_chat)
+        return settings
 
 
 async def flush_now(telegram_id: int, chat_id: int) -> None:
@@ -144,8 +171,8 @@ async def resume(telegram_id: int, chat_id: int) -> None:
     await flush_now(telegram_id, chat_id)
 
 
-async def _schedule(telegram_id: int, chat_id: int, upload_time: str) -> None:
-    when = plan_next(datetime.now(timezone.utc), upload_time)
+async def _schedule(telegram_id: int, chat_id: int, upload_time: str, random_window: bool) -> None:
+    when = plan_next(datetime.now(timezone.utc), upload_time, random_window)
     # Old rows with flush=False used random tick times. New rows always run
     # the whole queue and retain their stored time across restarts.
     await db.set_queue_state(telegram_id, chat_id, next_tick_at=when.isoformat(), flush=True)
@@ -177,7 +204,7 @@ async def _loop(telegram_id: int) -> None:
                     if not parse_hhmm(upload_time):
                         await refresh_status(telegram_id, chat_id)
                         return
-                    await _schedule(telegram_id, chat_id, upload_time)
+                    await _schedule(telegram_id, chat_id, upload_time, settings["deferred_random_window"])
                     await refresh_status(telegram_id, chat_id)
                     continue
                 delay = (when - datetime.now(timezone.utc)).total_seconds()

@@ -13,3 +13,13 @@ def test_deferred_columns_depend_on_migration(monkeypatch):
     assert not set(db.DEFERRED_KEYS) & set(db._settings_keys())
     monkeypatch.setattr(db, "deferred_available", True)
     assert set(db.DEFERRED_KEYS) <= set(db._settings_keys())
+
+
+
+def test_random_window_column_is_optional(monkeypatch):
+    monkeypatch.setattr(db, "deferred_available", True)
+    monkeypatch.setattr(db, "deferred_window_available", False)
+    assert "deferred_random_window" not in db._settings_keys()
+    assert "deferred_deadline" in db._settings_keys()
+    monkeypatch.setattr(db, "deferred_window_available", True)
+    assert "deferred_random_window" in db._settings_keys()

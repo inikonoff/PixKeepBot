@@ -42,11 +42,13 @@ DEFAULT_SETTINGS = {
     "upload_list": False,      # put a txt list of files into the folder (v5.17)
     "deferred": False,
     "deferred_deadline": "",  # local upload time, HH:MM
+    "deferred_random_window": False,
 }
 DEFERRED_KEYS = ("deferred", "deferred_deadline")
 
 # Enabled after startup confirms migrations 002 and 004.
 deferred_available = False
+deferred_window_available = False
 # Same for migrations/003_parent_folder.sql (parent folder columns).
 parent_available = False
 
@@ -58,13 +60,16 @@ def _account_cols() -> str:
 
 
 def _settings_keys() -> list[str]:
-    return [k for k in DEFAULT_SETTINGS if deferred_available or k not in DEFERRED_KEYS]
+    keys = [k for k in DEFAULT_SETTINGS if deferred_available or k not in DEFERRED_KEYS]
+    if not (deferred_available and deferred_window_available):
+        keys.remove("deferred_random_window")
+    return keys
 
 
 @_in_thread
 def check_schema() -> list[str]:
     """Startup check; returns the problems found (empty = all good)."""
-    global deferred_available, parent_available
+    global deferred_available, deferred_window_available, parent_available
 
     def probe(table: str, columns: str) -> str | None:
         try:
@@ -80,7 +85,9 @@ def check_schema() -> list[str]:
     parent = [probe("google_accounts", PARENT_COLS)]
     deferred_available = not any(deferred)
     parent_available = not any(parent)
-    return [p for p in deferred + parent if p]
+    window = probe("user_settings", "deferred_random_window") if deferred_available else None
+    deferred_window_available = deferred_available and window is None
+    return [p for p in [*deferred, *parent, window] if p]
 
 
 # --------------------------------------------------------------- settings ---
