@@ -7,10 +7,10 @@ import logging
 
 from aiohttp import web
 
-from pixkeep import db
+from pixkeep import db, tma
 from pixkeep.config import config
 from pixkeep.oauth import exchange_code, get_user_email
-from pixkeep.runtime import bot
+from pixkeep.runtime import bot, get_chat_lock
 
 
 def _oauth_page(ok: bool, text: str) -> web.Response:
@@ -41,7 +41,8 @@ async def oauth_callback(request: web.Request) -> web.Response:
     try:
         telegram_id, access_token, refresh_token = await exchange_code(state, code)
         email = await get_user_email(access_token)
-        await db.add_or_update_account(telegram_id, email, access_token, refresh_token)
+        async with get_chat_lock(telegram_id):
+            await db.add_or_update_account(telegram_id, email, access_token, refresh_token)
         await bot.send_message(
             telegram_id,
             f"Google Drive подключён ✅ ({email})\nТеперь пришли фото или файлы."
@@ -61,6 +62,7 @@ async def run_web():
     app.router.add_get("/oauth/callback", oauth_callback)
     app.router.add_get("/health", health)
     app.router.add_get("/", health)
+    tma.register(app)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", config.PORT)

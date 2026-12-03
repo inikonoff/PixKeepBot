@@ -17,6 +17,7 @@ from pixkeep.config import config
 from pixkeep.drive import account_quota
 from pixkeep.handlers.history import UPLOADS_KEYBOARD
 from pixkeep.oauth import build_auth_url
+from pixkeep.runtime import get_chat_lock
 
 router = Router(name="start")
 
@@ -111,7 +112,11 @@ async def accounts_cmd(message: Message):
 @router.callback_query(F.data.startswith("acct:"))
 async def on_switch_account(cq: CallbackQuery):
     account_id = int(cq.data.split(":", 1)[1])
-    await db.set_active_account(cq.from_user.id, account_id)
+    async with get_chat_lock(cq.from_user.id):
+        if not await db.get_account_by_id(cq.from_user.id, account_id):
+            await cq.answer("Аккаунт больше не подключён.", show_alert=True)
+            return
+        await db.set_active_account(cq.from_user.id, account_id)
     view = await _accounts_view(cq.from_user.id)
     if view:
         await cq.message.edit_reply_markup(reply_markup=view[1])
@@ -120,7 +125,8 @@ async def on_switch_account(cq: CallbackQuery):
 
 @router.message(Command("logout"))
 async def logout(message: Message):
-    await db.remove_all_accounts(message.from_user.id)
+    async with get_chat_lock(message.from_user.id):
+        await db.remove_all_accounts(message.from_user.id)
     await message.answer(
         "Отключил все твои Google-аккаунты. Чтобы подключить снова — /start.\n"
         "Токены удалены из базы. Доступ приложения можно также отозвать вручную "

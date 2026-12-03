@@ -1,0 +1,337 @@
+"""Telegram Mini App and its account-scoped Drive API."""
+import hashlib
+import hmac
+import json
+import logging
+import re
+import time
+from pathlib import Path
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
+
+import aiohttp
+from aiohttp import web
+
+from pixkeep import db, drive_utils
+from pixkeep.config import config
+from pixkeep.drive import DriveClient
+from pixkeep.oauth import TokenRevokedError
+from pixkeep.runtime import get_chat_lock
+
+ASSETS = Path(__file__).with_name("tma_assets")
+USER_ID = web.RequestKey("tma_user_id", int)
+SESSION_SECONDS = 3600
+INIT_SECONDS = 600
+FOLDER = "application/vnd.google-apps.folder"
+ID = re.compile(r"[A-Za-z0-9_-]{1,256}")
+FIELDS = "id,name,mimeType,size,modifiedTime,parents,ownedByMe,trashed,thumbnailLink,capabilities(canRename,canTrash)"
+IMAGE_TYPES = {"image/jpeg", "image/png", "image/gif", "image/webp", "image/avif"}
+
+
+def menu_url() -> str | None:
+    url = urlsplit(config.OAUTH_REDIRECT_URI)
+    return urlunsplit((url.scheme, url.netloc, "/tma/", "", "")) if url.scheme == "https" and url.netloc else None
+
+
+def telegram_user(init_data: str, now: int) -> int:
+    pairs = parse_qsl(init_data, keep_blank_values=True, strict_parsing=True, max_num_fields=30)
+    data = dict(pairs)
+    if len(data) != len(pairs):
+        raise ValueError("duplicate initData fields")
+    digest = data.pop("hash")
+    payload = "\n".join(f"{key}={value}" for key, value in sorted(data.items()))
+    secret = hmac.digest(b"WebAppData", config.BOT_TOKEN.encode(), "sha256")
+    expected = hmac.new(secret, payload.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(expected, digest) or not -30 <= now - int(data["auth_date"]) <= INIT_SECONDS:
+        raise ValueError("invalid or expired initData")
+    uid = json.loads(data["user"])["id"]
+    if type(uid) is not int:
+        raise ValueError("invalid Telegram user")
+    return uid
+
+
+def sign_session(payload: str) -> str:
+    return hmac.new(config.BOT_TOKEN.encode(), f"pixkeep-tma:{payload}".encode(), hashlib.sha256).hexdigest()
+
+
+async def login(request):
+    data = await request.json()
+    try:
+        uid = telegram_user(data["initData"], int(time.time()))
+    except (ValueError, KeyError, TypeError):
+        raise web.HTTPUnauthorized(reason="Откройте PixKeep из меню Telegram.")
+    if uid not in config.ADMIN_IDS:
+        raise web.HTTPForbidden(reason="Доступ к PixKeep закрыт.")
+    payload = f"{uid}.{int(time.time()) + SESSION_SECONDS}"
+    return web.json_response({"token": f"{payload}.{sign_session(payload)}"})
+
+
+@web.middleware
+async def api_errors(request, handler):
+    try:
+        response = await handler(request)
+    except web.HTTPException as exc:
+        response = web.json_response({"error": exc.reason}, status=exc.status)
+    except TokenRevokedError:
+        response = web.json_response({"error": "Подключите Google Drive заново через /accounts в боте."}, status=403)
+    except (ValueError, TypeError):
+        response = web.json_response({"error": "Некорректный запрос."}, status=400)
+    except Exception:
+        logging.exception("TMA request failed")
+        response = web.json_response({"error": "Не удалось выполнить запрос. Попробуйте ещё раз."}, status=502)
+    response.headers["Cache-Control"] = "no-store"
+    response.headers["X-Content-Type-Options"] = "nosniff"
+    return response
+
+
+@web.middleware
+async def authenticate(request, handler):
+    if request.path == "/api/tma/login":
+        return await handler(request)
+    try:
+        scheme, value = request.headers.get("Authorization", "").split(" ", 1)
+        user, expiry, digest = value.split(".")
+        uid = int(user)
+        valid = (scheme == "Bearer" and int(expiry) >= int(time.time())
+                 and hmac.compare_digest(sign_session(f"{user}.{expiry}"), digest))
+    except ValueError:
+        valid = False
+    if not valid:
+        raise web.HTTPUnauthorized(reason="Сессия истекла. Откройте PixKeep заново из меню Telegram.")
+    if uid not in config.ADMIN_IDS:
+        raise web.HTTPForbidden(reason="Доступ к PixKeep закрыт.")
+    request[USER_ID] = uid
+    return await handler(request)
+
+
+async def active_account(request):
+    account = await db.get_active_account(request[USER_ID])
+    expected = request.headers.get("X-PixKeep-Account")
+    if not account or str(account["id"]) != expected:
+        raise web.HTTPConflict(reason="Активный аккаунт изменился.")
+    return account
+
+
+async def session_info(request):
+    account = await db.get_active_account(request[USER_ID])
+    return web.json_response({"account": ({
+        "id": str(account["id"]), "email": account["email"],
+        "start": account.get("parent_folder_id") or "root",
+    } if account else None)})
+
+
+def checked_id(value):
+    if not isinstance(value, str) or not ID.fullmatch(value):
+        raise web.HTTPBadRequest(reason="Некорректный идентификатор файла.")
+    return value
+
+
+async def drive_json(drive, path, params):
+    async def run(session, token):
+        async with session.get(f"{drive_utils.API}/{path}", params=params,
+                               headers=drive_utils._headers(token)) as response:
+            if response.status in (403, 404):
+                raise web.HTTPNotFound(reason="Файл или папка недоступны.")
+            await drive_utils._check(response)
+            return await response.json()
+    return await drive.call(run)
+
+
+async def get_item(drive, item_id, *, allow_trashed=False):
+    item = await drive_json(drive, f"files/{checked_id(item_id)}", {"fields": FIELDS})
+    if (item.get("trashed") and not allow_trashed) or (item_id != "root" and not item.get("ownedByMe")):
+        raise web.HTTPNotFound(reason="Файл или папка недоступны.")
+    return item
+
+
+def public_item(item):
+    mime = item["mimeType"]
+    return {
+        "id": item["id"], "name": item["name"], "type": "folder" if mime == FOLDER else "file",
+        "mimeType": mime, "size": int(item["size"]) if item.get("size") else None,
+        "modifiedTime": item.get("modifiedTime"), "thumbnail": bool(item.get("thumbnailLink")),
+        "preview": mime in IMAGE_TYPES and int(item.get("size") or 0) <= 12 * 1024**2,
+        "canRename": bool(item.get("capabilities", {}).get("canRename")),
+        "canTrash": bool(item.get("capabilities", {}).get("canTrash")),
+    }
+
+
+async def children(drive, folder_id, page=None):
+    params = {"q": f"'{checked_id(folder_id)}' in parents and trashed=false and 'me' in owners",
+              "fields": f"nextPageToken,files({FIELDS})", "pageSize": 50, "orderBy": "folder,name_natural"}
+    if page:
+        params["pageToken"] = page
+    return await drive_json(drive, "files", params)
+
+
+async def folder(request):
+    account = await active_account(request)
+    item_id = request.match_info["id"]
+    async with DriveClient(account) as drive:
+        item = await get_item(drive, item_id)
+        if item["mimeType"] != FOLDER:
+            raise web.HTTPNotFound(reason="Папка недоступна.")
+        try:
+            page = await children(drive, item_id, request.query.get("page"))
+        except RuntimeError as exc:
+            if request.query.get("page") and str(exc).startswith("Google API 400:"):
+                raise web.HTTPConflict(reason="Список изменился. Обновите папку.")
+            raise
+        crumbs = [{"id": item_id, "name": item["name"] if item_id != "root" else "Папки PixKeep"}]
+        if not request.query.get("page"):
+            parent_ids = item.get("parents", []) if item_id != "root" else []
+            root_id = (await get_item(drive, "root"))["id"] if parent_ids else None
+            seen = {item["id"], root_id}
+            while parent_ids and parent_ids[0] not in seen and len(crumbs) < 32:
+                seen.add(parent_ids[0])
+                try:
+                    parent = await get_item(drive, parent_ids[0])
+                except web.HTTPNotFound:
+                    break
+                crumbs.insert(0, {"id": parent["id"], "name": parent["name"]})
+                parent_ids = parent.get("parents", [])
+            if item_id != "root":
+                crumbs.insert(0, {"id": "root", "name": "Папки PixKeep"})
+    return web.json_response({"folderId": item_id, "breadcrumbs": crumbs,
+                              "items": [public_item(row) for row in page.get("files", []) if row.get("ownedByMe")],
+                              "nextPageToken": page.get("nextPageToken")})
+
+
+async def file_details(request):
+    account = await active_account(request)
+    async with DriveClient(account) as drive:
+        return web.json_response(public_item(await get_item(drive, request.match_info["id"])))
+
+
+async def image(request):
+    account = await active_account(request)
+    original = request.match_info["kind"] == "preview"
+    async with DriveClient(account) as drive:
+        item = await get_item(drive, request.match_info["id"])
+        if original:
+            if not public_item(item)["preview"]:
+                raise web.HTTPNotFound(reason="Предпросмотр недоступен.")
+            url = f"{drive_utils.API}/files/{item['id']}?alt=media"
+            max_bytes = 12 * 1024**2
+        else:
+            url = item.get("thumbnailLink") or ""
+            parts = urlsplit(url)
+            host = parts.hostname or ""
+            if parts.scheme != "https" or not (host == "googleusercontent.com" or host.endswith(".googleusercontent.com")):
+                raise web.HTTPNotFound(reason="Миниатюра недоступна.")
+            max_bytes = 2 * 1024**2
+
+        async def fetch(session, token):
+            async with session.get(url, headers=drive_utils._headers(token), allow_redirects=original,
+                                   timeout=aiohttp.ClientTimeout(total=15)) as response:
+                if response.status != 200 and response.status != 401:
+                    raise web.HTTPNotFound(reason="Изображение недоступно.")
+                await drive_utils._check(response)
+                media = response.content_type
+                if media not in IMAGE_TYPES and original and media == "application/octet-stream":
+                    media = item["mimeType"]
+                if media not in IMAGE_TYPES:
+                    raise web.HTTPNotFound(reason="Изображение недоступно.")
+                data = bytearray()
+                async for chunk in response.content.iter_chunked(64 * 1024):
+                    data.extend(chunk)
+                    if len(data) > max_bytes:
+                        raise web.HTTPNotFound(reason="Изображение слишком большое.")
+                return web.Response(body=bytes(data), content_type=media)
+        return await drive.call(fetch)
+
+
+async def sync_history(uid, account_id, item, name=None):
+    for parent in item.get("parents", []):
+        for row in await db.list_uploads_by_folder(uid, parent):
+            if row["account_id"] != account_id or not any(f["id"] == item["id"] for f in row["files"]):
+                continue
+            files = [f if f["id"] != item["id"] else {**f, "name": name}
+                     for f in row["files"] if name is not None or f["id"] != item["id"]]
+            if files or row.get("comment"):
+                await db.update_upload(uid, row["id"], files=files)
+            else:
+                await db.delete_upload(uid, row["id"])
+
+
+async def empty_folder(drive, folder_id):
+    # Drive may return an empty page and a continuation token.
+    page = None
+    while True:
+        result = await drive_json(drive, "files", {
+            "q": f"'{checked_id(folder_id)}' in parents and trashed=false",
+            "fields": "nextPageToken,files(id)", "pageSize": 1, **({"pageToken": page} if page else {}),
+        })
+        if result.get("files"):
+            return False
+        page = result.get("nextPageToken")
+        if not page:
+            return True
+
+
+async def pending_destination(uid, account, folder_id):
+    if not db.deferred_available:
+        return False
+    return any(entry.get("folder_id") == folder_id and entry.get("account_email") == account["email"]
+               for entry in await db.queue_list(uid))
+
+
+async def mutate(request):
+    uid = request[USER_ID]
+    action = request.match_info["action"]
+    item_id = request.match_info["id"]
+    async with get_chat_lock(uid):
+        account = await active_account(request)
+        async with DriveClient(account) as drive:
+            item = await get_item(drive, item_id, allow_trashed=action != "rename")
+            is_folder = item["mimeType"] == FOLDER
+            if item_id == "root" or is_folder != (action == "empty-trash"):
+                raise web.HTTPBadRequest(reason="Действие недоступно для этого элемента.")
+            if action == "rename":
+                name = (await request.json()).get("name", "")
+                name = name.strip() if isinstance(name, str) else ""
+                if not name or len(name) > 255 or any(ord(ch) < 32 for ch in name):
+                    raise web.HTTPBadRequest(reason="Введите имя от 1 до 255 символов.")
+                await drive.call(lambda s, t: drive_utils.rename_file(s, t, item_id, name))
+                await sync_history(uid, account["id"], item, name)
+                return web.json_response({"name": name})
+            if is_folder and not item.get("trashed"):
+                if await pending_destination(uid, account, item_id):
+                    raise web.HTTPConflict(reason="В эту папку запланирована загрузка. Папка сохранена.")
+                if not await empty_folder(drive, item_id):
+                    raise web.HTTPConflict(reason="В папке появились файлы. Папка сохранена.")
+            if not item.get("trashed"):
+                await drive.call(lambda s, t: drive_utils.trash_file(s, t, item_id))
+            if is_folder:
+                for row in await db.list_uploads_by_folder(uid, item_id):
+                    if row["account_id"] == account["id"]:
+                        await db.delete_upload(uid, row["id"])
+                if account.get("parent_folder_id") == item_id:
+                    await db.set_parent_folder(uid, account["id"], None, None)
+                return web.json_response({"ok": True})
+            await sync_history(uid, account["id"], item)
+            for parent_id in item.get("parents", []):
+                try:
+                    parent = await get_item(drive, parent_id)
+                except web.HTTPNotFound:
+                    continue
+                if parent.get("capabilities", {}).get("canTrash") and await empty_folder(drive, parent_id):
+                    if not await pending_destination(uid, account, parent_id):
+                        return web.json_response({"emptyFolder": {"id": parent_id, "name": parent["name"]}})
+            return web.json_response({"ok": True})
+
+
+def register(app):
+    api = web.Application(middlewares=[api_errors, authenticate], client_max_size=16 * 1024)
+    api.router.add_post("/login", login)
+    api.router.add_get("/session", session_info)
+    api.router.add_get("/folder/{id}", folder)
+    api.router.add_get("/file/{id}", file_details)
+    api.router.add_get(r"/file/{id}/{kind:thumbnail|preview}", image)
+    api.router.add_post(r"/item/{id}/{action:rename|trash|empty-trash}", mutate)
+    app.add_subapp("/api/tma", api)
+    app.router.add_get("/tma/", serve_index)
+    app.router.add_static("/tma/assets/", ASSETS)
+
+
+async def serve_index(_request):
+    return web.FileResponse(ASSETS / "index.html", headers={"Cache-Control": "no-cache"})

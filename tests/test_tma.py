@@ -1,0 +1,232 @@
+"""Mini App API with a fake Drive and Telegram-signed test sessions."""
+import asyncio
+import hashlib
+import hmac
+import json
+import time
+from urllib.parse import urlencode
+
+import pytest
+from aiohttp import web
+from aiohttp.test_utils import TestClient, TestServer
+
+from pixkeep import db, drive_utils, tma
+
+
+def signed_data(uid, *, timestamp=None):
+    data = {"auth_date": str(timestamp if timestamp is not None else int(time.time())),
+            "user": json.dumps({"id": uid}, separators=(",", ":"))}
+    secret = hmac.digest(b"WebAppData", tma.config.BOT_TOKEN.encode(), "sha256")
+    payload = "\n".join(f"{key}={value}" for key, value in sorted(data.items()))
+    data["hash"] = hmac.new(secret, payload.encode(), hashlib.sha256).hexdigest()
+    return urlencode(data)
+
+
+class FakeDrive:
+    def __init__(self, account):
+        self.account = account
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *exc):
+        pass
+
+    async def call(self, fn):
+        return await fn(None, self.account["id"])
+
+
+@pytest.fixture
+def world(monkeypatch):
+    active = {1: 11, 2: 22}
+    accounts = {
+        key: {"id": key, "email": f"user{key}@example.test", "parent_folder_id": f"folder-{key}"}
+        for key in (11, 12, 22)
+    }
+    histories = {1: [{"id": 1, "account_id": 11, "folder_id": "folder-11",
+                     "files": [{"id": "photo-11", "name": "Фото.jpg"}]}], 2: []}
+    pending = []
+    records = {}
+    for key in accounts:
+        records[key] = {
+            "root": {"id": f"root-{key}", "name": "My Drive", "mimeType": tma.FOLDER},
+            f"folder-{key}": {"id": f"folder-{key}", "name": "Альбом", "mimeType": tma.FOLDER,
+                              "ownedByMe": True, "parents": [f"root-{key}"], "capabilities": {"canTrash": True}},
+            f"photo-{key}": {"id": f"photo-{key}", "name": "Фото.jpg", "mimeType": "image/jpeg",
+                             "ownedByMe": True, "parents": [f"folder-{key}"], "size": "123",
+                             "capabilities": {"canTrash": True, "canRename": True}},
+        }
+
+    async def get_active(uid):
+        return accounts.get(active.get(uid))
+
+    async def drive_json(drive, path, params):
+        visible = records[drive.account["id"]]
+        if path == "files":
+            parent = params["q"].split("'")[1]
+            children = [row for row in visible.values() if parent in row.get("parents", [])
+                        and not row.get("trashed")]
+            if params.get("pageToken") == "next":
+                return {"files": []}
+            return {"files": children, **({"nextPageToken": "next"} if params.get("pageSize") == 50 else {})}
+        item_id = path.split("/")[1]
+        if item_id not in visible:
+            raise web.HTTPNotFound()
+        return visible[item_id]
+
+    async def rename(_session, account, item_id, name):
+        records[account][item_id]["name"] = name
+
+    async def trash(_session, account, item_id):
+        records[account][item_id]["trashed"] = True
+
+    async def history(uid, folder_id):
+        return [row for row in histories[uid] if row["folder_id"] == folder_id]
+
+    async def update(uid, row_id, **fields):
+        next(row for row in histories[uid] if row["id"] == row_id).update(fields)
+
+    async def remove(uid, row_id):
+        histories[uid][:] = [row for row in histories[uid] if row["id"] != row_id]
+
+    async def set_parent(_uid, account_id, folder_id, _name):
+        accounts[account_id]["parent_folder_id"] = folder_id
+
+    async def queue_list(_uid):
+        return pending
+
+    monkeypatch.setattr(tma.config, "ADMIN_IDS", {1, 2})
+    monkeypatch.setattr(tma, "DriveClient", FakeDrive)
+    monkeypatch.setattr(tma, "drive_json", drive_json)
+    monkeypatch.setattr(db, "get_active_account", get_active)
+    monkeypatch.setattr(db, "list_uploads_by_folder", history)
+    monkeypatch.setattr(db, "update_upload", update)
+    monkeypatch.setattr(db, "delete_upload", remove)
+    monkeypatch.setattr(db, "set_parent_folder", set_parent)
+    monkeypatch.setattr(db, "deferred_available", True)
+    monkeypatch.setattr(db, "queue_list", queue_list)
+    monkeypatch.setattr(drive_utils, "rename_file", rename)
+    monkeypatch.setattr(drive_utils, "trash_file", trash)
+    return active, accounts, records, histories, pending
+
+
+def app_client():
+    app = web.Application()
+    tma.register(app)
+    return TestClient(TestServer(app))
+
+
+async def sign_in(client, uid, account):
+    response = await client.post("/api/tma/login", json={"initData": signed_data(uid)})
+    assert response.status == 200
+    return {"Authorization": "Bearer " + (await response.json())["token"], "X-PixKeep-Account": str(account)}
+
+
+def test_signed_access_and_live_account_switch(world):
+    active, _, records, _, _ = world
+    records[11]["foreign-file"] = {"id": "foreign-file", "name": "Shared", "mimeType": "image/jpeg",
+                                   "ownedByMe": False, "parents": ["folder-11"]}
+
+    async def go():
+        async with app_client() as client:
+            assert (await client.get("/tma/")).status == 200
+            assert (await client.get("/tma/assets/app.js")).status == 200
+            assert (await client.get("/api/tma/session")).status == 401
+            assert (await client.post("/api/tma/login", json={"initData": signed_data(3)})).status == 403
+            stale = signed_data(1, timestamp=int(time.time()) - tma.INIT_SECONDS - 1)
+            assert (await client.post("/api/tma/login", json={"initData": stale})).status == 401
+            bad = signed_data(1).replace("hash=", "hash=0")
+            assert (await client.post("/api/tma/login", json={"initData": bad})).status == 401
+
+            first = await sign_in(client, 1, 11)
+            second = await sign_in(client, 2, 22)
+            folder = await (await client.get("/api/tma/folder/folder-11", headers=first)).json()
+            assert [item["id"] for item in folder["items"]] == ["photo-11"]
+            assert folder["nextPageToken"] == "next"
+            page = await (await client.get("/api/tma/folder/folder-11?page=next", headers=first)).json()
+            assert page["items"] == []
+            assert (await client.get("/api/tma/file/photo-11", headers=second)).status == 404
+            assert (await client.get("/api/tma/file/foreign-file", headers=first)).status == 404
+            assert (await client.post("/api/tma/item/photo-11/trash", headers=second)).status == 404
+
+            active[1] = 12
+            assert (await client.get("/api/tma/file/photo-11", headers=first)).status == 409
+            assert (await client.post("/api/tma/item/photo-11/trash", headers=first)).status == 409
+            info = await (await client.get("/api/tma/session", headers=first)).json()
+            assert info["account"]["start"] == "folder-12"
+
+    asyncio.run(go())
+
+
+def test_empty_folder_requires_confirmation_and_blocks_pending_upload(world):
+    _, accounts, records, history, pending = world
+
+    async def go():
+        async with app_client() as client:
+            headers = await sign_in(client, 1, 11)
+            rename = await client.post("/api/tma/item/photo-11/rename", headers=headers, json={"name": "Новый.jpg"})
+            assert rename.status == 200
+            assert history[1][0]["files"][0]["name"] == "Новый.jpg"
+            assert (await client.post("/api/tma/item/folder-11/empty-trash", headers=headers)).status == 409
+            trash = await client.post("/api/tma/item/photo-11/trash", headers=headers)
+            assert (await trash.json())["emptyFolder"]["id"] == "folder-11"
+            assert not history[1]
+            assert not records[11]["folder-11"].get("trashed")
+
+            pending.append({"folder_id": "folder-11", "account_email": accounts[11]["email"]})
+            assert (await client.post("/api/tma/item/folder-11/empty-trash", headers=headers)).status == 409
+            pending.clear()
+            assert (await client.post("/api/tma/item/folder-11/empty-trash", headers=headers)).status == 200
+            assert records[11]["folder-11"]["trashed"]
+            assert accounts[11]["parent_folder_id"] is None
+
+    asyncio.run(go())
+
+
+def test_private_thumbnail_is_proxied_with_account_credentials(world, monkeypatch):
+    _, _, records, _, _ = world
+    photo = records[11]["photo-11"]
+    photo["thumbnailLink"] = "https://lh3.googleusercontent.com/test"
+    calls = []
+
+    class Response:
+        status = 200
+        content_type = "image/png"
+
+        @property
+        def content(self):
+            return self
+
+        async def iter_chunked(self, _size):
+            yield b"image bytes"
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            pass
+
+    class Session:
+        def get(self, url, *, headers, allow_redirects, timeout):
+            calls.append((url, headers["Authorization"], allow_redirects))
+            return Response()
+
+    async def drive_call(self, call):
+        return await call(Session(), f"token-{self.account['id']}")
+
+    monkeypatch.setattr(FakeDrive, "call", drive_call)
+
+    async def go():
+        async with app_client() as client:
+            authorized = await sign_in(client, 1, 11)
+            other = await sign_in(client, 2, 22)
+            assert (await client.get("/api/tma/file/photo-11/thumbnail", headers=other)).status == 404
+            thumbnail = await client.get("/api/tma/file/photo-11/thumbnail", headers=authorized)
+            assert thumbnail.status == 200
+            assert thumbnail.headers["Cache-Control"] == "no-store"
+            assert await thumbnail.read() == b"image bytes"
+            photo["thumbnailLink"] = "https://example.test/untrusted"
+            assert (await client.get("/api/tma/file/photo-11/thumbnail", headers=authorized)).status == 404
+            assert calls == [("https://lh3.googleusercontent.com/test", "Bearer token-11", False)]
+
+    asyncio.run(go())

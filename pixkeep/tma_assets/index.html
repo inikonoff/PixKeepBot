@@ -1,0 +1,51 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="referrer" content="no-referrer">
+  <meta name="color-scheme" content="light dark">
+  <title>Файлы PixKeep</title>
+  <link rel="stylesheet" href="/tma/assets/style.css">
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <script src="/tma/assets/app.js" defer></script>
+</head>
+<body>
+  <main>
+    <header class="top">
+      <div class="brand"><span class="mark" aria-hidden="true">P</span><div><h1>Файлы PixKeep</h1><p id="account"></p></div></div>
+      <div id="views" class="views" role="group" aria-label="Вид каталога" hidden>
+        <button id="grid" type="button" aria-label="Плитки" title="Плитки">▦</button>
+        <button id="list" type="button" aria-label="Список" title="Список">☰</button>
+      </div>
+    </header>
+    <nav id="crumbs" aria-label="Путь к папке"></nav>
+    <section class="content" aria-label="Содержимое папки">
+      <div id="notice" role="status"></div>
+      <div id="items" class="grid"></div>
+      <button id="more" class="secondary" type="button" hidden>Показать ещё</button>
+    </section>
+  </main>
+  <dialog id="details" aria-labelledby="detail-title">
+    <div class="sheet-head"><h2 id="detail-title"></h2><button id="close-details" aria-label="Закрыть" type="button">×</button></div>
+    <div id="preview"></div>
+    <dl id="metadata"></dl>
+    <div class="actions">
+      <button id="rename" class="secondary" type="button">Переименовать</button>
+      <button id="trash" class="danger" type="button">В корзину</button>
+    </div>
+  </dialog>
+  <dialog id="prompt" aria-labelledby="prompt-title">
+    <form id="prompt-form">
+      <h2 id="prompt-title"></h2>
+      <p id="prompt-text"></p>
+      <label id="name-field" hidden>Новое имя <input id="name-input" maxlength="255"></label>
+      <p id="prompt-error" role="alert" hidden></p>
+      <div class="actions">
+        <button id="cancel" type="button" class="secondary">Отмена</button>
+        <button id="confirm" type="submit">Подтвердить</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>

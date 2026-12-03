@@ -19,9 +19,9 @@ import shutil
 from aiogram import Dispatcher
 from aiogram.filters import BaseFilter
 from aiogram.fsm.storage.memory import MemoryStorage
-from aiogram.types import BotCommand
+from aiogram.types import BotCommand, MenuButtonWebApp, WebAppInfo
 
-from pixkeep import db, scheduler
+from pixkeep import db, scheduler, tma
 from pixkeep.config import config
 from pixkeep.handlers import routers
 from pixkeep.housekeeping import housekeeping_loop
@@ -101,6 +101,11 @@ async def main():
     await bot.set_my_commands(BOT_COMMANDS)
     await _check_schema()
     await run_web()
+    if url := tma.menu_url():
+        try:
+            await bot.set_chat_menu_button(menu_button=MenuButtonWebApp(text="Файлы PixKeep", web_app=WebAppInfo(url=url)))
+        except Exception:
+            logging.exception("couldn't set the Mini App menu button")
     keepalive_task = asyncio.create_task(db.keep_alive_loop())
     housekeeping_task = asyncio.create_task(housekeeping_loop())
     if db.deferred_available:
