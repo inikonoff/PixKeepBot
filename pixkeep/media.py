@@ -13,6 +13,8 @@ from aiogram.types import Message
 
 from pixkeep.runtime import LOCAL_TZ
 
+NUMBERED_PREFIXES = ("", "img", "pic", "photo")
+
 BOT_API_DOWNLOAD_LIMIT = 20 * 1024 * 1024   # Bot API: bots can't download files > 20 MB
 
 _DEFAULT_EXT = {"photo": ".jpg", "document": ".jpg", "audio": ".mp3", "voice": ".ogg"}
@@ -20,6 +22,10 @@ _DEFAULT_EXT = {"photo": ".jpg", "document": ".jpg", "audio": ".mp3", "voice": "
 # photo_2026-10-28_22-09-01.jpg).
 _PREFIX = {"photo": "photo", "document": "file", "video": "video", "audio": "audio",
            "voice": "voice", "video_note": "round", "animation": "animation"}
+
+
+def numbered_name(number: int, prefix: str = "") -> str:
+    return f"{prefix}_{number:03d}" if prefix in NUMBERED_PREFIXES[1:] else f"{number:03d}"
 
 
 @dataclass

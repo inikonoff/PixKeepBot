@@ -36,6 +36,7 @@ def _in_thread(fn):
 DEFAULT_SETTINGS = {
     "clean_metadata": True,
     "anonymize_names": False,
+    "numbered_prefix": "",
     "auto_date_folder": False,
     "replace_duplicates": False,
     "photo_fix": "off",        # off | auto | always   (v5.17)
@@ -49,6 +50,7 @@ DEFERRED_KEYS = ("deferred", "deferred_deadline")
 # Enabled after startup confirms migrations 002 and 004.
 deferred_available = False
 deferred_window_available = False
+numbered_prefix_available = False
 # Same for migrations/003_parent_folder.sql (parent folder columns).
 parent_available = False
 
@@ -63,13 +65,15 @@ def _settings_keys() -> list[str]:
     keys = [k for k in DEFAULT_SETTINGS if deferred_available or k not in DEFERRED_KEYS]
     if not (deferred_available and deferred_window_available):
         keys.remove("deferred_random_window")
+    if not numbered_prefix_available:
+        keys.remove("numbered_prefix")
     return keys
 
 
 @_in_thread
 def check_schema() -> list[str]:
     """Startup check; returns the problems found (empty = all good)."""
-    global deferred_available, deferred_window_available, parent_available
+    global deferred_available, deferred_window_available, numbered_prefix_available, parent_available
 
     def probe(table: str, columns: str) -> str | None:
         try:
@@ -87,7 +91,9 @@ def check_schema() -> list[str]:
     parent_available = not any(parent)
     window = probe("user_settings", "deferred_random_window") if deferred_available else None
     deferred_window_available = deferred_available and window is None
-    return [p for p in [*deferred, *parent, window] if p]
+    prefix = probe("user_settings", "numbered_prefix")
+    numbered_prefix_available = prefix is None
+    return [p for p in [*deferred, *parent, window, prefix] if p]
 
 
 # --------------------------------------------------------------- settings ---

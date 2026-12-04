@@ -31,6 +31,7 @@ from pixkeep.drive_utils import (
     replace_file_content,
     upload_file,
 )
+from pixkeep.media import NUMBERED_PREFIXES, numbered_name
 from pixkeep.oauth import TokenRevokedError, build_auth_url
 from pixkeep.runtime import LOCAL_TZ, bot, heartbeat
 
@@ -69,8 +70,14 @@ def plan_uploads(names: list[str], hashes: list[str], known: dict[str, str],
 
 
 def _next_file_number(names: dict[str, set[str]]) -> int:
-    stems = (os.path.splitext(name)[0] for name in names)
-    return max((int(stem) for stem in stems if stem.isascii() and stem.isdecimal()), default=0) + 1
+    highest = 0
+    for name in names:
+        stem = os.path.splitext(name)[0]
+        prefix, _, suffix = stem.partition("_")
+        number = suffix if prefix in NUMBERED_PREFIXES[1:] else stem
+        if number.isascii() and number.isdecimal():
+            highest = max(highest, int(number))
+    return highest + 1
 
 
 class DestinationMissing(Exception):
@@ -94,7 +101,7 @@ async def share_destination(account: dict, folder_name: str) -> tuple[str, str]:
 async def upload_all(account: dict, items: list[dict], folder_name: str,
                      replace_duplicates: bool = False,
                      on_progress=None, *, target_id: str | None = None,
-                     number_files: bool = False) -> tuple[list[dict], str, str]:
+                     number_files: bool = False, numbered_prefix: str = "") -> tuple[list[dict], str, str]:
     """Upload every item into the folder, concurrently (UPLOAD_CONCURRENCY),
     continuing past individual failures. Returns (results, link, folder_id).
 
@@ -144,7 +151,7 @@ async def upload_all(account: dict, items: list[dict], folder_name: str,
                     continue
                 if number_files:
                     ext = os.path.splitext(it["upload_path"])[1] or ".jpg"
-                    name = f"{number:03d}{ext}"
+                    name = numbered_name(number, numbered_prefix) + ext
                     items[i] = {**it, "upload_name": name}
                     numbered_names[digest] = name
                     number += 1
@@ -261,7 +268,8 @@ async def upload_and_record(account: dict, telegram_id: int, items: list[dict], 
     user_settings = await db.get_settings(telegram_id)
     results, link, folder_id = await upload_all(
         account, items, folder_name, user_settings["replace_duplicates"], on_progress,
-        target_id=target_id, number_files=user_settings["anonymize_names"])
+        target_id=target_id, number_files=user_settings["anonymize_names"],
+        numbered_prefix=user_settings["numbered_prefix"])
     out = Outcome(results=results, link=link, folder_id=folder_id,
                   folder_name=folder_name.strip(), email=account["email"])
 

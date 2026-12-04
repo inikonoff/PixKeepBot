@@ -77,6 +77,8 @@ async def _check_schema() -> None:
         missing.append("• загрузка по расписанию — migrations/002_deferred_upload.sql и migrations/004_deferred_target.sql")
     elif not db.deferred_window_available:
         missing.append("• интервал ±15 минут — migrations/005_deferred_window.sql")
+    if not db.numbered_prefix_available:
+        missing.append("• шаблоны имён — migrations/006_numbered_prefix.sql")
     if not db.parent_available:
         missing.append("• родительская папка — migrations/003_parent_folder.sql")
     text = ("⚠️ В базе не хватает таблиц или колонок, поэтому выключено:\n" + "\n".join(missing)

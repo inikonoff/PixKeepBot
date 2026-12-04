@@ -15,6 +15,7 @@ from pixkeep import db, scheduler, texts
 from pixkeep.drive import with_drive
 from pixkeep.drive_utils import ensure_folder, get_file_meta, list_folders
 from pixkeep.handlers import menu
+from pixkeep.media import NUMBERED_PREFIXES, numbered_name
 from pixkeep.runtime import Flow
 
 router = Router(name="settings")
@@ -41,6 +42,10 @@ def _settings_keyboard(s: dict, account: dict | None = None) -> InlineKeyboardMa
             text=f"📂 Родительская папка: {texts.parent_label(account.get('parent_folder_name'))}"[:60],
             callback_data="par",
         )]]
+    template_row = []
+    if s["anonymize_names"]:
+        preview = numbered_name(1, s["numbered_prefix"])
+        template_row = [[InlineKeyboardButton(text=f"🔤 Шаблон: {preview}", callback_data="numfmt")]]
     return InlineKeyboardMarkup(inline_keyboard=parent_row + [
         [InlineKeyboardButton(
             text=f"{clean_mark} Чистить метаданные (EXIF/GPS)",
@@ -50,6 +55,7 @@ def _settings_keyboard(s: dict, account: dict | None = None) -> InlineKeyboardMa
             text=f"{rename_mark} Нумеровать файлы по порядку в папке",
             callback_data="toggle:anonymize_names",
         )],
+    ] + template_row + [
         [InlineKeyboardButton(
             text=f"{date_mark} Папка по дате съёмки (без вопроса)",
             callback_data="toggle:auto_date_folder",
@@ -137,6 +143,44 @@ async def on_toggle_setting(cq: CallbackQuery):
     s[field] = new_value
     await cq.message.edit_reply_markup(reply_markup=await _settings_markup(cq.from_user.id, s))
     await cq.answer("Обновлено")
+
+
+@router.callback_query((F.data == "numfmt") | F.data.startswith("numfmt:"))
+async def on_numbered_template(cq: CallbackQuery):
+    if not db.numbered_prefix_available:
+        await cq.answer("Выполни миграцию 006_numbered_prefix.sql в Supabase и перезапусти бота.", show_alert=True)
+        return
+    uid = cq.from_user.id
+    s = await db.get_settings(uid)
+    _, _, choice = cq.data.partition(":")
+    if choice == "back" or not s["anonymize_names"]:
+        await cq.message.edit_text(SETTINGS_TEXT, reply_markup=await _settings_markup(uid, s))
+    else:
+        if cq.data.startswith("numfmt:"):
+            prefix = "" if choice == "plain" else choice
+            if prefix not in NUMBERED_PREFIXES:
+                await cq.answer()
+                return
+            if prefix == s["numbered_prefix"]:
+                await cq.answer("Этот шаблон уже выбран")
+                return
+            await db.set_setting(uid, "numbered_prefix", prefix)
+            s["numbered_prefix"] = prefix
+        choices = [
+            InlineKeyboardButton(
+                text=("✓ " if s["numbered_prefix"] == prefix else "") + numbered_name(1, prefix),
+                callback_data=f"numfmt:{prefix or 'plain'}",
+            )
+            for prefix in NUMBERED_PREFIXES
+        ]
+        await cq.message.edit_text(
+            "Выбери шаблон имени. Нумерация продолжится в той же папке.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                choices[:2], choices[2:],
+                [InlineKeyboardButton(text="⬅️ Назад", callback_data="numfmt:back")],
+            ]),
+        )
+    await cq.answer()
 
 
 @router.callback_query(F.data == "cycle:photo_fix")

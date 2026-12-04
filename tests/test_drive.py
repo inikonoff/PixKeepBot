@@ -251,8 +251,10 @@ def test_numbering_continues_in_destination_and_skips_duplicates(tmp_path, monke
     fake = FakeDrive()
     account = _account("good")
 
+    upload_settings = {**db.DEFAULT_SETTINGS, "anonymize_names": True, "replace_duplicates": True}
+
     async def settings(_):
-        return {**db.DEFAULT_SETTINGS, "anonymize_names": True, "replace_duplicates": True}
+        return upload_settings
 
     async def quota(*args, **kwargs):
         return None
@@ -270,14 +272,24 @@ def test_numbering_continues_in_destination_and_skips_duplicates(tmp_path, monke
 
         # Include a numbered file with a different extension and no MD5.
         fake.files["numeric"] = {"name": "007.png", "parents": [first.folder_id], "mime": "file"}
+        upload_settings["numbered_prefix"] = "img"
         batch = _items(tmp_path, b"a", b"c", b"c", b"d")
         second = await delivery.upload_and_record(account, 1, batch, "Trip", None, target_id=first.folder_id)
-        assert [r["upload_name"] for r in second.uploaded] == ["008.jpg", "009.jpg"]
-        assert [r["duplicate_of"] for r in second.duplicates] == ["001.jpg", "008.jpg"]
+        assert [r["upload_name"] for r in second.uploaded] == ["img_008.jpg", "img_009.jpg"]
+        assert [r["duplicate_of"] for r in second.duplicates] == ["001.jpg", "img_008.jpg"]
         assert [fake.files[r["file_id"]]["name"] for r in first.uploaded] == ["001.jpg", "002.jpg"]
 
-        third = await delivery.upload_and_record(account, 1, _items(tmp_path, b"e"), "Other", None)
-        assert [r["upload_name"] for r in third.uploaded] == ["001.jpg"]
+        upload_settings["numbered_prefix"] = "pic"
+        third = await delivery.upload_and_record(account, 1, _items(tmp_path, b"e"), "Trip", None)
+        assert [r["upload_name"] for r in third.uploaded] == ["pic_010.jpg"]
+
+        upload_settings["numbered_prefix"] = "photo"
+        fourth = await delivery.upload_and_record(account, 1, _items(tmp_path, b"f"), "Other", None)
+        assert [r["upload_name"] for r in fourth.uploaded] == ["photo_001.jpg"]
+
+        upload_settings["numbered_prefix"] = ""
+        fifth = await delivery.upload_and_record(account, 1, _items(tmp_path, b"g"), "Trip", None)
+        assert [r["upload_name"] for r in fifth.uploaded] == ["011.jpg"]
 
     asyncio.run(_with_server(fake, monkeypatch, go))
 
