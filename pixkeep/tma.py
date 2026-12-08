@@ -350,6 +350,77 @@ async def pending_destination(uid, account, folder_id):
                for entry in await db.queue_list(uid))
 
 
+async def clear_folder_history(uid, account, folder_ids):
+    for folder_id in folder_ids:
+        for row in await db.list_uploads_by_folder(uid, folder_id):
+            if row["account_id"] == account["id"]:
+                await db.delete_upload(uid, row["id"])
+    if account.get("parent_folder_id") in folder_ids:
+        await db.set_parent_folder(uid, account["id"], None, None)
+
+
+async def folder_tree(drive, folder_id):
+    seen = {folder_id}
+    stack = [folder_id]
+    while stack:
+        current = stack.pop()
+        page_token = None
+        while True:
+            page = await children(drive, current, page_token, folders=True)
+            for child in page.get("files", []):
+                if child["mimeType"] == FOLDER and child.get("ownedByMe") and child["id"] not in seen:
+                    seen.add(child["id"])
+                    stack.append(child["id"])
+            page_token = page.get("nextPageToken")
+            if not page_token:
+                break
+    return seen
+
+
+async def trash_selection(request):
+    uid = request[USER_ID]
+    selected = (await request.json()).get("ids")
+    if not isinstance(selected, list) or not 1 <= len(selected) <= 50:
+        raise web.HTTPBadRequest(reason="Выберите от 1 до 50 элементов.")
+    ids = list(dict.fromkeys(checked_id(item_id) for item_id in selected))
+    if "root" in ids:
+        raise web.HTTPBadRequest(reason="Корень Диска нельзя отправить в корзину.")
+
+    moved, failed = [], []
+    async with get_chat_lock(uid):
+        account = await active_account(request)
+        entries = await db.queue_list(uid) if db.deferred_available else []
+        pending = {entry.get("folder_id") for entry in entries
+                   if entry.get("account_email") == account["email"]}
+        async with DriveClient(account) as drive:
+            for item_id in ids:
+                name = "Элемент"
+                try:
+                    item = await get_item(drive, item_id, allow_trashed=True)
+                    name = item["name"]
+                    if not item.get("trashed") and not item.get("capabilities", {}).get("canTrash"):
+                        raise web.HTTPForbidden(reason="Google Диск не разрешает отправить этот элемент в корзину.")
+                    is_folder = item["mimeType"] == FOLDER
+                    tree = ({item_id} if item.get("trashed") else await folder_tree(drive, item_id)) if is_folder else set()
+                    if tree & pending:
+                        raise web.HTTPConflict(reason="В папку или её подпапку запланирована загрузка.")
+                    if not item.get("trashed"):
+                        await drive.call(lambda session, token: drive_utils.trash_file(session, token, item_id))
+                    if is_folder:
+                        await clear_folder_history(uid, account, tree)
+                    else:
+                        await sync_history(uid, account["id"], item)
+                    moved.append(item_id)
+                except web.HTTPException as exc:
+                    failed.append({"id": item_id, "name": name, "error": exc.reason})
+                except TokenRevokedError:
+                    failed.append({"id": item_id, "name": name, "error": "Подключите Google Drive заново."})
+                except Exception:
+                    logging.exception("TMA could not trash a selected item")
+                    failed.append({"id": item_id, "name": name, "error": "Не удалось завершить операцию."})
+    return web.json_response({"moved": moved, "failed": failed})
+
+
 async def mutate(request):
     uid = request[USER_ID]
     action = request.match_info["action"]
@@ -377,11 +448,7 @@ async def mutate(request):
             if not item.get("trashed"):
                 await drive.call(lambda s, t: drive_utils.trash_file(s, t, item_id))
             if is_folder:
-                for row in await db.list_uploads_by_folder(uid, item_id):
-                    if row["account_id"] == account["id"]:
-                        await db.delete_upload(uid, row["id"])
-                if account.get("parent_folder_id") == item_id:
-                    await db.set_parent_folder(uid, account["id"], None, None)
+                await clear_folder_history(uid, account, {item_id})
                 return web.json_response({"ok": True})
             await sync_history(uid, account["id"], item)
             for parent_id in item.get("parents", []):
@@ -403,6 +470,7 @@ def register(app):
     api.router.add_post("/folder/{id}/share", share_folder)
     api.router.add_get("/file/{id}", file_details)
     api.router.add_get(r"/file/{id}/{kind:thumbnail|preview}", image)
+    api.router.add_post("/files/delete", trash_selection)
     api.router.add_post(r"/item/{id}/{action:rename|trash|empty-trash}", mutate)
     app.add_subapp("/api/tma", api)
     app.router.add_get("/tma/", serve_index)

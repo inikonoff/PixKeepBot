@@ -33,6 +33,8 @@ let navigation = 0;
 let detailRequest = 0;
 let action;
 let syncing = false;
+let selecting = false;
+const selectedItems = new Map();
 let photos = [];
 let photoIndex = -1;
 let photoRequest;
@@ -138,7 +140,8 @@ function makeImage(item, kinds) {
 }
 
 function setView(view) {
-  items.className = view;
+  items.classList.toggle("grid", view === "grid");
+  items.classList.toggle("list", view === "list");
   el("grid").setAttribute("aria-pressed", view === "grid");
   el("list").setAttribute("aria-pressed", view === "list");
   try { localStorage.setItem("pixkeep-view", view); } catch { /* optional preference */ }
@@ -158,17 +161,72 @@ function folderCreatedLabel(timestamp) {
   return `${folderDateFormat.format(date)} · ${weekdays[date.getDay()]}`;
 }
 
+function updateSelection() {
+  const toggle = el("select-items");
+  toggle.hidden = !items.querySelector('[data-trashable="true"]');
+  toggle.textContent = selecting ? "Готово" : "Выбрать";
+  toggle.setAttribute("aria-pressed", String(selecting));
+  el("selection").hidden = !selecting;
+  el("selection-count").textContent = `Выбрано: ${selectedItems.size}`;
+  el("trash-selection").disabled = !selectedItems.size;
+  items.classList.toggle("selecting", selecting);
+  for (const row of items.querySelectorAll("[data-item-id]")) {
+    if (!selecting) row.removeAttribute("aria-pressed");
+    else row.setAttribute("aria-pressed", String(selectedItems.has(row.dataset.itemId)));
+    row.disabled = selecting && row.dataset.trashable !== "true";
+  }
+}
+
+function clearSelection() {
+  selecting = false;
+  selectedItems.clear();
+  updateSelection();
+}
+
+function toggleSelected(item) {
+  if (selectedItems.has(item.id)) selectedItems.delete(item.id);
+  else if (selectedItems.size < 50) selectedItems.set(item.id, item);
+  else notice("За раз можно отправить в корзину до 50 элементов.");
+  updateSelection();
+}
+
+function deleteSelected() {
+  const selected = [...selectedItems.values()];
+  const startFolder = folderId;
+  const startAccount = account?.id;
+  if (!selected.length) return;
+  ask({
+    title: `Отправить в корзину выбранное (${selected.length})?`,
+    text: selected.some((item) => item.type === "folder")
+      ? "Выбранные папки попадут в корзину вместе с их содержимым."
+      : "Выбранные файлы попадут в корзину Google Диска.",
+    confirm: "В корзину",
+    run: async () => {
+      if (folderId !== startFolder || account?.id !== startAccount) return;
+      const result = await api("files/delete", { method: "POST", body: { ids: selected.map((item) => item.id) } });
+      if (folderId !== startFolder || account?.id !== startAccount) return;
+      const message = [`В корзине: ${result.moved.length}.`];
+      for (const item of result.failed) message.push(`${item.name} — ${item.error}`);
+      await openFolder(startFolder, null, message.join("\n"));
+    },
+  });
+}
+
 function tile(item) {
   const row = button("", () => {
-    if (item.type === "folder") openFolder(item.id);
+    if (selecting) toggleSelected(item);
+    else if (item.type === "folder") openFolder(item.id);
     else if (isViewablePhoto(item)) openPhoto(item.id);
     else openFile(item.id);
   });
   row.className = "item";
+  row.dataset.itemId = item.id;
+  row.dataset.trashable = String(Boolean(item.canTrash));
   row.setAttribute("aria-label", item.name);
   const visual = node("span", "", "visual");
   visual.setAttribute("aria-hidden", "true");
-  visual.append(node("span", item.type === "folder" ? "📁" : "📄"));
+  visual.append(node("span", item.type === "folder" ? "📁" : "📄"),
+    node("span", "✓", "selection-mark"));
   if (item.type === "file" && item.thumbnail) {
     const img = makeImage(item, ["thumbnail"]);
     img.hidden = false;
@@ -276,6 +334,7 @@ async function openFolder(id, page = null, message = "") {
     nextPage = null;
     forgetImages(items);
     items.replaceChildren();
+    clearSelection();
     el("more").hidden = true;
   }
   el("more").disabled = true;
@@ -302,6 +361,7 @@ async function openFolder(id, page = null, message = "") {
       }
       section.lastElementChild.append(...result.items.map(tile));
     }
+    updateSelection();
     nextPage = result.nextPageToken;
     el("more").hidden = !nextPage;
     notice(items.childElementCount || nextPage ? message : [message, "Папка пуста."].filter(Boolean).join(" "));
@@ -578,6 +638,7 @@ async function syncAccount(initial = false) {
     if (details.open) details.close();
     forgetImages(items);
     items.replaceChildren();
+    clearSelection();
     breadcrumb([]);
     el("account").textContent = account?.email || "";
     el("views").hidden = !account;
@@ -593,6 +654,7 @@ async function syncAccount(initial = false) {
       if (viewer.open) viewer.close();
       forgetImages(items);
       items.replaceChildren();
+      clearSelection();
       if (prompt.open) prompt.close();
       if (folderLink.open) folderLink.close();
       if (details.open) details.close();
@@ -685,6 +747,14 @@ el("copy-folder-link").onclick = async () => {
     el("folder-link-status").textContent = "Ссылка выделена. Скопируйте её через меню телефона.";
   }
 };
+el("select-items").onclick = () => {
+  if (selecting) clearSelection();
+  else {
+    selecting = true;
+    updateSelection();
+  }
+};
+el("trash-selection").onclick = deleteSelected;
 el("grid").onclick = () => setView("grid");
 el("list").onclick = () => setView("list");
 el("more").onclick = () => openFolder(folderId, nextPage);
@@ -731,6 +801,7 @@ async function start() {
     else if (viewer.open && !photoInfo.hidden) closePhotoInfo();
     else if (viewer.open) viewer.close();
     else if (details.open) details.close();
+    else if (selecting) clearSelection();
     else [...el("crumbs").querySelectorAll("button")].at(-1)?.click();
   });
   document.addEventListener("visibilitychange", () => { if (!document.hidden) syncAccount(); });

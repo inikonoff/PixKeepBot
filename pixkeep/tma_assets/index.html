@@ -21,10 +21,15 @@
     </header>
     <div class="folder-bar">
       <nav id="crumbs" aria-label="Путь к папке"></nav>
+      <button id="select-items" type="button" hidden>Выбрать</button>
       <button id="share-folder" type="button" aria-label="Скопировать ссылку на папку" title="Скопировать ссылку на папку" hidden>🔗</button>
     </div>
     <section class="content" aria-label="Содержимое папки">
       <div id="notice" role="status"></div>
+      <div id="selection" hidden>
+        <span id="selection-count" aria-live="polite"></span>
+        <button id="trash-selection" class="danger" type="button" disabled>В корзину</button>
+      </div>
       <div id="items" class="grid"></div>
       <button id="more" class="secondary" type="button" hidden>Показать ещё</button>
     </section>

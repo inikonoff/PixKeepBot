@@ -152,3 +152,21 @@ body:has(#photo-viewer[open]) { overflow: hidden; }
 #photo-info dt, #photo-info-status { color: #c6cedd; }
 #photo-info-status:empty { display: none; }
 #photo-info .actions:has(button[hidden] + button[hidden]) { display: none; }
+
+#select-items { flex: none; background: var(--canvas); color: var(--accent); padding: .4rem .65rem; }
+#selection {
+  display: flex; align-items: center; justify-content: space-between; gap: .5rem;
+  position: sticky; top: 0; z-index: 1; background: var(--surface); padding: .45rem .6rem;
+  border: 1px solid var(--line); border-radius: .7rem; margin-bottom: .75rem;
+}
+#selection-count { font-size: .875rem; font-weight: 620; }
+.visual .selection-mark {
+  display: none; position: absolute; z-index: 1; top: .3rem; right: .3rem;
+  width: 1.35rem; height: 1.35rem; border-radius: 50%; place-items: center;
+  font-size: .85rem; background: var(--surface); color: transparent; border: 1px solid var(--accent);
+}
+.selecting .item[data-trashable="true"] .selection-mark { display: grid; }
+.selecting .item[aria-pressed="true"] { border-color: var(--accent); }
+.selecting .item[aria-pressed="true"] .selection-mark { background: var(--accent); color: var(--on-accent); }
+.selecting .item:disabled { cursor: default; }
+#notice p { white-space: pre-line; }

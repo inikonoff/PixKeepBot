@@ -330,3 +330,39 @@ def test_folder_sharing_requires_owned_folder_and_updates_history(world, monkeyp
             assert calls == [(11, "folder-11")]
 
     asyncio.run(go())
+
+
+def test_bulk_trash_handles_files_folders_and_partial_failures(world):
+    active, accounts, records, histories, pending = world
+    records[11]["nested"] = {"id": "nested", "name": "Вложенная", "mimeType": tma.FOLDER,
+                             "parents": ["folder-11"], "ownedByMe": True}
+    histories[1].append({"id": 2, "account_id": 11, "folder_id": "nested",
+                         "files": [{"id": "child-photo", "name": "Фото.jpg"}]})
+    pending.append({"folder_id": "nested", "account_email": accounts[11]["email"]})
+
+    async def go():
+        async with app_client() as client:
+            headers = await sign_in(client, 1, 11)
+            url = "/api/tma/files/delete"
+            blocked = await client.post(url, headers=headers, json={"ids": ["root"]})
+            assert blocked.status == 400
+            result = await client.post(url, headers=headers, json={"ids": ["photo-11", "folder-11", "photo-22"]})
+            data = await result.json()
+            assert data["moved"] == ["photo-11"]
+            assert [item["id"] for item in data["failed"]] == ["folder-11", "photo-22"]
+            assert "запланирована" in data["failed"][0]["error"]
+            assert not records[11]["folder-11"].get("trashed")
+            assert not records[22]["photo-22"].get("trashed")
+            assert [row["id"] for row in histories[1]] == [2]
+
+            pending.clear()
+            result = await client.post(url, headers=headers, json={"ids": ["folder-11"]})
+            assert (await result.json())["moved"] == ["folder-11"]
+            assert records[11]["folder-11"]["trashed"]
+            assert histories[1] == []
+            assert accounts[11]["parent_folder_id"] is None
+
+            active[1] = 12
+            assert (await client.post(url, headers=headers, json={"ids": ["photo-12"]})).status == 409
+
+    asyncio.run(go())
