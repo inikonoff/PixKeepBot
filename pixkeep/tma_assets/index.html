@@ -19,6 +19,11 @@
         <button id="list" type="button" aria-label="Список" title="Список">☰</button>
       </div>
     </header>
+    <form id="search-form" role="search" hidden>
+      <input id="search-query" type="search" placeholder="Имя файла или папки" aria-label="Имя файла или папки" maxlength="120" required>
+      <button type="submit" class="secondary">Найти</button>
+      <button id="close-search" type="button" class="secondary" aria-label="Закрыть поиск" hidden>×</button>
+    </form>
     <div class="folder-bar">
       <nav id="crumbs" aria-label="Путь к папке"></nav>
       <button id="select-items" type="button" hidden>Выбрать</button>
@@ -28,6 +33,7 @@
       <div id="notice" role="status"></div>
       <div id="selection" hidden>
         <span id="selection-count" aria-live="polite"></span>
+        <button id="move-selection" class="secondary" type="button" disabled>Переместить</button>
         <button id="trash-selection" class="danger" type="button" disabled>В корзину</button>
       </div>
       <div id="items" class="grid"></div>
@@ -82,6 +88,17 @@
       <a id="open-folder-link" class="secondary" target="_blank" rel="noopener noreferrer">Открыть</a>
       <button id="copy-folder-link" type="button" class="secondary">Скопировать</button>
     </div>
+  </dialog>
+  <dialog id="destination" aria-labelledby="destination-title">
+    <div class="sheet-head">
+      <h2 id="destination-title">Куда переместить?</h2>
+      <button id="close-destination" type="button" aria-label="Закрыть">×</button>
+    </div>
+    <nav id="destination-path" aria-label="Путь к папке назначения"></nav>
+    <p id="destination-status" role="status"></p>
+    <div id="destination-folders"></div>
+    <button id="destination-more" class="secondary" type="button" hidden>Показать ещё</button>
+    <button id="move-here" class="secondary" type="button" disabled>Переместить сюда</button>
   </dialog>
   <dialog id="prompt" aria-labelledby="prompt-title">
     <form id="prompt-form">

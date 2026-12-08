@@ -25,7 +25,7 @@ INIT_SECONDS = 600
 FOLDER = "application/vnd.google-apps.folder"
 ROOT = {"id": "root", "name": "Папки PixKeep", "mimeType": FOLDER}
 ID = re.compile(r"[A-Za-z0-9_-]{1,256}")
-FIELDS = "id,name,mimeType,size,createdTime,modifiedTime,parents,ownedByMe,trashed,thumbnailLink,capabilities(canRename,canTrash)"
+FIELDS = "id,name,mimeType,size,createdTime,modifiedTime,parents,ownedByMe,trashed,thumbnailLink,capabilities(canRename,canTrash,canMoveItemWithinDrive,canAddChildren)"
 FOLDER_DATE = re.compile(r"(\d{2})\.(\d{2})(?:\.(\d{4}|\d{2}))?", re.ASCII)
 MONTHS = (
     "Январь", "Февраль", "Март", "Апрель", "Май", "Июнь",
@@ -161,6 +161,7 @@ def public_item(item):
         "preview": mime in IMAGE_TYPES and int(item.get("size") or 0) <= 12 * 1024**2,
         "canRename": bool(item.get("capabilities", {}).get("canRename")),
         "canTrash": bool(item.get("capabilities", {}).get("canTrash")),
+        "canMove": bool(item.get("capabilities", {}).get("canMoveItemWithinDrive")),
     }
 
 
@@ -222,13 +223,14 @@ async def folder(request):
     item_id = request.match_info["id"]
     page_token = request.query.get("page")
     grouped = request.query.get("grouped") == "1"
+    folder_filter = False if grouped else True if request.query.get("folders") == "1" else None
     async with DriveClient(account) as drive:
         # drive.file can list accessible children of root without access to root's metadata.
         item = ROOT if item_id == "root" else await get_item(drive, item_id)
         if item["mimeType"] != FOLDER:
             raise web.HTTPNotFound(reason="Папка недоступна.")
         try:
-            page = await children(drive, item_id, page_token, folders=False if grouped else None)
+            page = await children(drive, item_id, page_token, folders=folder_filter)
         except RuntimeError as exc:
             if page_token and str(exc).startswith("Google API 400:"):
                 raise web.HTTPConflict(reason="Список изменился. Обновите папку.")
@@ -249,8 +251,32 @@ async def folder(request):
             crumbs.insert(0, {"id": ROOT["id"], "name": ROOT["name"]})
         groups = await all_folder_groups(drive, item_id) if grouped and not page_token else []
     return web.json_response({"folderId": item_id, "breadcrumbs": crumbs, "folderGroups": groups,
+                              "canAddChildren": bool(item.get("capabilities", {}).get("canAddChildren")),
                               "items": [public_item(row) for row in page.get("files", []) if row.get("ownedByMe")],
                               "nextPageToken": page.get("nextPageToken")})
+
+
+async def search(request):
+    account = await active_account(request)
+    needle = request.query.get("q", "").strip().casefold()
+    if not 1 <= len(needle) <= 120:
+        raise web.HTTPBadRequest(reason="Введите от 1 до 120 символов.")
+    page_token = request.query.get("page")
+    matches = []
+    async with DriveClient(account) as drive:
+        # Drive's name contains predicate only matches prefixes.
+        for _ in range(5):
+            params = {"q": "trashed=false and 'me' in owners", "pageSize": 100,
+                      "fields": f"nextPageToken,files({FIELDS})", "orderBy": "name_natural"}
+            if page_token:
+                params["pageToken"] = page_token
+            page = await drive_json(drive, "files", params)
+            matches = [public_item(item) for item in page.get("files", [])
+                       if item.get("ownedByMe") and needle in item["name"].casefold()]
+            page_token = page.get("nextPageToken")
+            if matches or not page_token:
+                break
+    return web.json_response({"items": matches, "nextPageToken": page_token})
 
 
 async def share_folder(request):
@@ -377,14 +403,19 @@ async def folder_tree(drive, folder_id):
     return seen
 
 
-async def trash_selection(request):
-    uid = request[USER_ID]
-    selected = (await request.json()).get("ids")
+def selection_ids(data):
+    selected = data.get("ids") if isinstance(data, dict) else None
     if not isinstance(selected, list) or not 1 <= len(selected) <= 50:
         raise web.HTTPBadRequest(reason="Выберите от 1 до 50 элементов.")
     ids = list(dict.fromkeys(checked_id(item_id) for item_id in selected))
     if "root" in ids:
-        raise web.HTTPBadRequest(reason="Корень Диска нельзя отправить в корзину.")
+        raise web.HTTPBadRequest(reason="Корень Диска нельзя выбрать для этой операции.")
+    return ids
+
+
+async def trash_selection(request):
+    uid = request[USER_ID]
+    ids = selection_ids(await request.json())
 
     moved, failed = [], []
     async with get_chat_lock(uid):
@@ -417,6 +448,62 @@ async def trash_selection(request):
                     failed.append({"id": item_id, "name": name, "error": "Подключите Google Drive заново."})
                 except Exception:
                     logging.exception("TMA could not trash a selected item")
+                    failed.append({"id": item_id, "name": name, "error": "Не удалось завершить операцию."})
+    return web.json_response({"moved": moved, "failed": failed})
+
+
+async def destination_ancestors(drive, destination):
+    seen = {destination["id"]}
+    parents = list(destination.get("parents", []))
+    while parents:
+        parent_id = parents.pop()
+        if parent_id in seen:
+            continue
+        seen.add(parent_id)
+        try:
+            parent = await get_item(drive, parent_id)
+        except web.HTTPNotFound:
+            continue
+        parents.extend(parent.get("parents", []))
+    return seen
+
+
+async def move_selection(request):
+    uid = request[USER_ID]
+    data = await request.json()
+    ids = selection_ids(data)
+    destination_id = checked_id(data.get("destination"))
+    if destination_id == "root":
+        raise web.HTTPBadRequest(reason="Выберите папку назначения.")
+    moved, failed = [], []
+    async with get_chat_lock(uid):
+        account = await active_account(request)
+        async with DriveClient(account) as drive:
+            destination = await get_item(drive, destination_id)
+            if destination["mimeType"] != FOLDER or not destination.get("capabilities", {}).get("canAddChildren"):
+                raise web.HTTPForbidden(reason="В эту папку нельзя перемещать элементы.")
+            ancestors = await destination_ancestors(drive, destination)
+            for item_id in ids:
+                name = "Элемент"
+                try:
+                    item = await get_item(drive, item_id)
+                    name = item["name"]
+                    parents = list(item.get("parents", []))
+                    if item_id in ancestors:
+                        raise web.HTTPConflict(reason="Нельзя переместить папку в неё саму или в её подпапку.")
+                    if destination_id not in parents:
+                        if not item.get("capabilities", {}).get("canMoveItemWithinDrive"):
+                            raise web.HTTPForbidden(reason="Google Диск не разрешает переместить этот элемент.")
+                        await drive.call(lambda s, t: drive_utils.move_file(s, t, item_id, destination_id, parents))
+                        if item["mimeType"] != FOLDER:
+                            await sync_history(uid, account["id"], {**item, "parents": parents})
+                    moved.append(item_id)
+                except web.HTTPException as exc:
+                    failed.append({"id": item_id, "name": name, "error": exc.reason})
+                except TokenRevokedError:
+                    failed.append({"id": item_id, "name": name, "error": "Подключите Google Drive заново."})
+                except Exception:
+                    logging.exception("TMA could not move a selected item")
                     failed.append({"id": item_id, "name": name, "error": "Не удалось завершить операцию."})
     return web.json_response({"moved": moved, "failed": failed})
 
@@ -470,7 +557,9 @@ def register(app):
     api.router.add_post("/folder/{id}/share", share_folder)
     api.router.add_get("/file/{id}", file_details)
     api.router.add_get(r"/file/{id}/{kind:thumbnail|preview}", image)
+    api.router.add_get("/search", search)
     api.router.add_post("/files/delete", trash_selection)
+    api.router.add_post("/files/move", move_selection)
     api.router.add_post(r"/item/{id}/{action:rename|trash|empty-trash}", mutate)
     app.add_subapp("/api/tma", api)
     app.router.add_get("/tma/", serve_index)

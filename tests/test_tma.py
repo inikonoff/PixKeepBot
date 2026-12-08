@@ -366,3 +366,65 @@ def test_bulk_trash_handles_files_folders_and_partial_failures(world):
             assert (await client.post(url, headers=headers, json={"ids": ["photo-12"]})).status == 409
 
     asyncio.run(go())
+
+
+def test_search_matches_substrings_and_respects_account_ownership(world, monkeypatch):
+    original = tma.drive_json
+
+    async def drive_json(drive, path, params):
+        if params.get("q") == "trashed=false and 'me' in owners":
+            assert drive.account["id"] == 11
+            if not params.get("pageToken"):
+                return {"files": [], "nextPageToken": "page-2"}
+            return {"files": [
+                {"id": "photo-11", "name": "Фото_Концерт.jpg", "mimeType": "image/jpeg", "ownedByMe": True},
+                {"id": "other", "name": "Концерт", "mimeType": tma.FOLDER, "ownedByMe": False},
+                {"id": "folder-11", "name": "Архив концертов", "mimeType": tma.FOLDER, "ownedByMe": True},
+            ]}
+        return await original(drive, path, params)
+
+    monkeypatch.setattr(tma, "drive_json", drive_json)
+
+    async def go():
+        async with app_client() as client:
+            headers = await sign_in(client, 1, 11)
+            assert (await client.get("/api/tma/search", headers=headers)).status == 400
+            response = await client.get("/api/tma/search", headers=headers, params={"q": "КОНЦЕРТ"})
+            data = await response.json()
+            assert [item["id"] for item in data["items"]] == ["photo-11", "folder-11"]
+            assert data["nextPageToken"] is None
+
+    asyncio.run(go())
+
+
+def test_move_selection_preserves_destination_and_blocks_folder_cycles(world, monkeypatch):
+    active, _, records, histories, _ = world
+    records[11]["nested"] = {"id": "nested", "name": "Вложенная", "mimeType": tma.FOLDER,
+                             "parents": ["folder-11"], "ownedByMe": True,
+                             "capabilities": {"canAddChildren": True}}
+    records[11]["photo-11"]["capabilities"]["canMoveItemWithinDrive"] = True
+    calls = []
+
+    async def move(_session, account, file_id, destination, parents):
+        calls.append((account, file_id, destination, parents))
+        records[account][file_id]["parents"] = [destination]
+
+    monkeypatch.setattr(drive_utils, "move_file", move)
+
+    async def go():
+        async with app_client() as client:
+            headers = await sign_in(client, 1, 11)
+            url = "/api/tma/files/move"
+            body = {"ids": ["folder-11", "photo-11", "photo-22"], "destination": "nested"}
+            response = await client.post(url, headers=headers, json=body)
+            data = await response.json()
+            assert data["moved"] == ["photo-11"]
+            assert "подпапку" in data["failed"][0]["error"]
+            assert data["failed"][1]["id"] == "photo-22"
+            assert records[11]["photo-11"]["parents"] == ["nested"]
+            assert not histories[1]
+            assert calls == [(11, "photo-11", "nested", ["folder-11"])]
+            active[1] = 12
+            assert (await client.post(url, headers=headers, json=body)).status == 409
+
+    asyncio.run(go())

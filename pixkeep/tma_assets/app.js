@@ -35,6 +35,9 @@ let action;
 let syncing = false;
 let selecting = false;
 const selectedItems = new Map();
+const destination = el("destination");
+let searchQuery = "";
+let destinationRequest = 0;
 let photos = [];
 let photoIndex = -1;
 let photoRequest;
@@ -163,17 +166,19 @@ function folderCreatedLabel(timestamp) {
 
 function updateSelection() {
   const toggle = el("select-items");
-  toggle.hidden = !items.querySelector('[data-trashable="true"]');
+  toggle.hidden = !items.querySelector('[data-selectable="true"]');
   toggle.textContent = selecting ? "Готово" : "Выбрать";
   toggle.setAttribute("aria-pressed", String(selecting));
   el("selection").hidden = !selecting;
   el("selection-count").textContent = `Выбрано: ${selectedItems.size}`;
-  el("trash-selection").disabled = !selectedItems.size;
+  const selected = [...selectedItems.values()];
+  el("trash-selection").disabled = !selected.length || selected.some((item) => !item.canTrash);
+  el("move-selection").disabled = !selected.length || selected.some((item) => !item.canMove);
   items.classList.toggle("selecting", selecting);
   for (const row of items.querySelectorAll("[data-item-id]")) {
     if (!selecting) row.removeAttribute("aria-pressed");
     else row.setAttribute("aria-pressed", String(selectedItems.has(row.dataset.itemId)));
-    row.disabled = selecting && row.dataset.trashable !== "true";
+    row.disabled = selecting && row.dataset.selectable !== "true";
   }
 }
 
@@ -186,7 +191,7 @@ function clearSelection() {
 function toggleSelected(item) {
   if (selectedItems.has(item.id)) selectedItems.delete(item.id);
   else if (selectedItems.size < 50) selectedItems.set(item.id, item);
-  else notice("За раз можно отправить в корзину до 50 элементов.");
+  else notice("За раз можно выбрать до 50 элементов.");
   updateSelection();
 }
 
@@ -207,7 +212,7 @@ function deleteSelected() {
       if (folderId !== startFolder || account?.id !== startAccount) return;
       const message = [`В корзине: ${result.moved.length}.`];
       for (const item of result.failed) message.push(`${item.name} — ${item.error}`);
-      await openFolder(startFolder, null, message.join("\n"));
+      await reloadCatalog(message.join("\n"));
     },
   });
 }
@@ -221,7 +226,7 @@ function tile(item) {
   });
   row.className = "item";
   row.dataset.itemId = item.id;
-  row.dataset.trashable = String(Boolean(item.canTrash));
+  row.dataset.selectable = String(Boolean(item.canTrash || item.canMove));
   row.setAttribute("aria-label", item.name);
   const visual = node("span", "", "visual");
   visual.setAttribute("aria-hidden", "true");
@@ -322,20 +327,79 @@ function catalogGroup(label) {
   return section;
 }
 
+function resetListing() {
+  if (viewer.open) viewer.close();
+  if (folderLink.open) folderLink.close();
+  if (destination.open) destination.close();
+  el("share-folder").hidden = true;
+  photos = [];
+  thumbnails.clear();
+  nextPage = null;
+  forgetImages(items);
+  items.replaceChildren();
+  clearSelection();
+  el("more").hidden = true;
+}
+
+function appendItems(label, id, rows) {
+  if (!rows.length) return;
+  let section = el(id);
+  if (!section) {
+    section = catalogGroup(label);
+    section.id = id;
+    items.append(section);
+  }
+  section.lastElementChild.append(...rows.map(tile));
+  photos.push(...rows.filter(isViewablePhoto));
+}
+
+function reloadCatalog(message = "") {
+  return searchQuery ? openSearch(searchQuery, null, message) : openFolder(folderId, null, message);
+}
+
+function loadNextPage() {
+  return searchQuery ? openSearch(searchQuery, nextPage) : openFolder(folderId, nextPage);
+}
+
+async function openSearch(query, page = null, message = "") {
+  const run = ++navigation;
+  if (!page) {
+    searchQuery = query;
+    resetListing();
+    breadcrumb([{ id: "root", name: "Поиск" }]);
+    el("close-search").hidden = false;
+    tg?.BackButton?.show();
+  }
+  el("more").disabled = true;
+  notice("Ищу…");
+  try {
+    const params = new URLSearchParams({ q: query });
+    if (page) params.set("page", page);
+    const result = await api(`search?${params}`);
+    if (run !== navigation) return;
+    appendItems("Результаты поиска", "search-results", result.items);
+    updateSelection();
+    nextPage = result.nextPageToken;
+    el("more").hidden = !nextPage;
+    const empty = nextPage ? "В этой части каталога совпадений нет. Можно искать дальше." : "Ничего не найдено.";
+    notice(items.childElementCount ? message : [message, empty].filter(Boolean).join(" "));
+  } catch (error) {
+    if (run !== navigation) return;
+    if (error.status === 409 && await syncAccount()) return;
+    notice(error.message, () => openSearch(query));
+  } finally {
+    if (run === navigation) el("more").disabled = false;
+  }
+}
+
 async function openFolder(id, page = null, message = "") {
   const run = ++navigation;
   if (!page) {
-    if (viewer.open) viewer.close();
-    if (folderLink.open) folderLink.close();
-    el("share-folder").hidden = true;
-    photos = [];
-    thumbnails.clear();
+    searchQuery = "";
+    el("search-query").value = "";
+    el("close-search").hidden = true;
+    resetListing();
     folderId = id;
-    nextPage = null;
-    forgetImages(items);
-    items.replaceChildren();
-    clearSelection();
-    el("more").hidden = true;
   }
   el("more").disabled = true;
   notice("Загружаю папку…");
@@ -351,16 +415,7 @@ async function openFolder(id, page = null, message = "") {
         items.append(section);
       }
     }
-    photos.push(...result.items.filter(isViewablePhoto));
-    if (result.items.length) {
-      let section = el("catalog-files");
-      if (!section) {
-        section = catalogGroup("Файлы");
-        section.id = "catalog-files";
-        items.append(section);
-      }
-      section.lastElementChild.append(...result.items.map(tile));
-    }
+    appendItems("Файлы", "catalog-files", result.items);
     updateSelection();
     nextPage = result.nextPageToken;
     el("more").hidden = !nextPage;
@@ -466,7 +521,7 @@ async function movePhoto(step) {
     let page = nextPage;
     try {
       while (target >= photos.length && page && viewer.open && photoRequest === currentPhoto) {
-        await openFolder(currentFolder, page);
+        await loadNextPage();
         if (nextPage === page || folderId !== currentFolder) break;
         page = nextPage;
       }
@@ -519,7 +574,7 @@ function renderFileInfo(item, prefix, close) {
     run: async (name) => {
       await mutate(item.id, "rename", { name });
       close();
-      await openFolder(folderId, null, "Имя обновлено.");
+      await reloadCatalog("Имя обновлено.");
     },
   });
   el(prefix + "trash").onclick = () => ask({
@@ -528,7 +583,7 @@ function renderFileInfo(item, prefix, close) {
       const result = await mutate(item.id, "trash");
       close();
       const originalAccount = account?.id;
-      await openFolder(folderId, null, "Файл в корзине.");
+      await reloadCatalog("Файл в корзине.");
       if (result.emptyFolder && account?.id === originalAccount) offerFolderTrash(result.emptyFolder);
     },
   });
@@ -592,6 +647,65 @@ function mutate(id, operation, body) {
   return api(`item/${encodeURIComponent(id)}/${operation}`, { method: "POST", body });
 }
 
+async function chooseDestination(id = "root", page = null) {
+  const request = ++destinationRequest;
+  el("move-here").disabled = true;
+  el("destination-more").hidden = true;
+  el("destination-status").textContent = "Загружаю папки…";
+  if (!page) el("destination-folders").replaceChildren();
+  try {
+    const query = `?folders=1${page ? `&page=${encodeURIComponent(page)}` : ""}`;
+    const result = await api(`folder/${encodeURIComponent(id)}${query}`);
+    if (request !== destinationRequest || !destination.open) return;
+    if (!page) {
+      const path = el("destination-path");
+      path.replaceChildren();
+      for (const crumb of result.breadcrumbs) {
+        path.append(crumb.id === id ? node("span", crumb.name) : button(crumb.name, () => chooseDestination(crumb.id)));
+      }
+    }
+    for (const item of result.items) {
+      if (item.type !== "folder" || selectedItems.has(item.id)) continue;
+      const entry = button(item.name, () => chooseDestination(item.id));
+      entry.className = "secondary";
+      el("destination-folders").append(entry);
+    }
+    const more = el("destination-more");
+    more.hidden = !result.nextPageToken;
+    more.onclick = () => chooseDestination(id, result.nextPageToken);
+    el("destination-status").textContent = el("destination-folders").childElementCount
+      ? "" : "Здесь нет доступных подпапок.";
+    el("move-here").disabled = !result.canAddChildren || selectedItems.has(id);
+    el("move-here").onclick = () => moveSelected(id);
+  } catch (error) {
+    if (request !== destinationRequest || !destination.open) return;
+    if (error.status === 409 && await syncAccount()) return;
+    el("destination-status").textContent = error.message;
+  }
+}
+
+async function moveSelected(id) {
+  const startAccount = account?.id;
+  const startFolder = folderId;
+  const startSearch = searchQuery;
+  const ids = [...selectedItems.keys()];
+  el("move-here").disabled = true;
+  el("destination-status").textContent = "Перемещаю…";
+  try {
+    const result = await api("files/move", { method: "POST", body: { ids, destination: id } });
+    if (account?.id !== startAccount || folderId !== startFolder || searchQuery !== startSearch) return;
+    destination.close();
+    const message = [`Перемещено: ${result.moved.length}.`];
+    for (const item of result.failed) message.push(`${item.name} — ${item.error}`);
+    await reloadCatalog(message.join("\n"));
+  } catch (error) {
+    if (!destination.open) return;
+    if (error.status === 409 && await syncAccount()) return;
+    el("destination-status").textContent = error.message;
+    el("move-here").disabled = false;
+  }
+}
+
 function offerFolderTrash(folder) {
   ask({
     title: "Оставить пустую папку?",
@@ -600,6 +714,10 @@ function offerFolderTrash(folder) {
     run: async () => {
       await mutate(folder.id, "empty-trash");
       if (!await syncAccount()) {
+        if (searchQuery) {
+          await reloadCatalog("Папка в корзине.");
+          return;
+        }
         const crumbs = [...el("crumbs").querySelectorAll("button")];
         const parent = crumbs.at(-1);
         if (parent) parent.click();
@@ -642,6 +760,8 @@ async function syncAccount(initial = false) {
     breadcrumb([]);
     el("account").textContent = account?.email || "";
     el("views").hidden = !account;
+    el("search-form").hidden = !account;
+    if (destination.open) destination.close();
     el("more").hidden = true;
     if (account) await openFolder(account.start);
     else notice("Подключите Google Drive в чате через /start, затем вернитесь сюда.");
@@ -661,6 +781,8 @@ async function syncAccount(initial = false) {
       breadcrumb([]);
       el("account").textContent = "";
       el("views").hidden = true;
+      el("search-form").hidden = true;
+      if (destination.open) destination.close();
       el("more").hidden = true;
       notice(error.message, () => syncAccount(true));
     }
@@ -755,9 +877,20 @@ el("select-items").onclick = () => {
   }
 };
 el("trash-selection").onclick = deleteSelected;
+el("move-selection").onclick = () => {
+  destination.showModal();
+  chooseDestination();
+};
+el("close-destination").onclick = () => destination.close();
+el("search-form").addEventListener("submit", (event) => {
+  event.preventDefault();
+  const query = el("search-query").value.trim();
+  if (query) openSearch(query);
+});
+el("close-search").onclick = () => openFolder(folderId);
 el("grid").onclick = () => setView("grid");
 el("list").onclick = () => setView("list");
-el("more").onclick = () => openFolder(folderId, nextPage);
+el("more").onclick = loadNextPage;
 el("close-details").onclick = () => details.close();
 el("cancel").onclick = () => prompt.close();
 details.addEventListener("close", () => forgetImages(el("preview")));
@@ -798,10 +931,12 @@ async function start() {
   tg?.BackButton?.onClick(() => {
     if (prompt.open) prompt.close();
     else if (folderLink.open) folderLink.close();
+    else if (destination.open) destination.close();
     else if (viewer.open && !photoInfo.hidden) closePhotoInfo();
     else if (viewer.open) viewer.close();
     else if (details.open) details.close();
     else if (selecting) clearSelection();
+    else if (searchQuery) openFolder(folderId);
     else [...el("crumbs").querySelectorAll("button")].at(-1)?.click();
   });
   document.addEventListener("visibilitychange", () => { if (!document.hidden) syncAccount(); });

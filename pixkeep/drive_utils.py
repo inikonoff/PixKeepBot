@@ -352,6 +352,16 @@ async def rename_file(session: aiohttp.ClientSession, token: str,
         await _check(resp, ok=(200,))
 
 
+async def move_file(session: aiohttp.ClientSession, token: str,
+                    file_id: str, destination: str, parents: list[str]) -> None:
+    params = {"addParents": destination, "fields": "id"}
+    if parents:
+        params["removeParents"] = ",".join(parents)
+    async with session.patch(f"{API}/files/{file_id}", params=params, json={},
+                             headers=_headers(token)) as resp:
+        await _check(resp, ok=(200,))
+
+
 async def get_file_meta(session: aiohttp.ClientSession, token: str,
                         file_id: str) -> dict:
     """{"name": str, "size": int|None}"""

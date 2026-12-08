@@ -165,8 +165,23 @@ body:has(#photo-viewer[open]) { overflow: hidden; }
   width: 1.35rem; height: 1.35rem; border-radius: 50%; place-items: center;
   font-size: .85rem; background: var(--surface); color: transparent; border: 1px solid var(--accent);
 }
-.selecting .item[data-trashable="true"] .selection-mark { display: grid; }
+.selecting .item[data-selectable="true"] .selection-mark { display: grid; }
 .selecting .item[aria-pressed="true"] { border-color: var(--accent); }
 .selecting .item[aria-pressed="true"] .selection-mark { background: var(--accent); color: var(--on-accent); }
 .selecting .item:disabled { cursor: default; }
 #notice p { white-space: pre-line; }
+
+#search-form {
+  display: flex; gap: .35rem; align-items: center; padding: .4rem clamp(.75rem, 4vw, 2rem);
+  background: var(--surface);
+}
+#search-query { flex: 1; min-width: 0; margin: 0; }
+#search-form button { flex: none; }
+#selection { flex-wrap: wrap; }
+#selection-count { flex: 1; min-width: max-content; }
+#selection button { font-size: .875rem; }
+#destination-path { margin-top: .5rem; }
+#destination-status { color: var(--muted); margin: .5rem 0; }
+#destination-folders { display: grid; gap: .35rem; }
+#destination-folders button { text-align: left; overflow-wrap: anywhere; }
+#move-here, #destination-more { margin-top: .65rem; }
