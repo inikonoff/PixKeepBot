@@ -184,3 +184,21 @@ body:has(#photo-viewer[open]) { overflow: hidden; }
 #destination-folders { display: grid; gap: .35rem; }
 #destination-folders button { text-align: left; overflow-wrap: anywhere; }
 #move-here, #destination-more { margin-top: .65rem; }
+
+#rename-form { display: grid; gap: .65rem; margin-top: .65rem; }
+#rename-form select {
+  display: block; width: 100%; max-width: 100%; margin-top: .3rem; padding: .55rem;
+  border: 1px solid var(--line); border-radius: .5rem; font: inherit;
+  background: var(--canvas); color: var(--text);
+}
+#rename-status { color: var(--muted); }
+#rename-status:empty, #rename-preview:empty { display: none; }
+#rename-preview {
+  max-height: min(32dvh, 18rem); overflow: auto; margin: 0; padding: 0 0 0 1.5rem;
+  overflow-wrap: anywhere;
+}
+#rename-preview li { padding: .4rem .2rem; border-bottom: 1px solid var(--line); }
+#rename-preview li span { display: block; }
+#rename-preview .rename-error { color: var(--danger); font-size: .85rem; }
+#rename-form .actions { flex-wrap: wrap; }
+#rename-status { white-space: pre-line; }

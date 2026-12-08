@@ -428,3 +428,51 @@ def test_move_selection_preserves_destination_and_blocks_folder_cycles(world, mo
             assert (await client.post(url, headers=headers, json=body)).status == 409
 
     asyncio.run(go())
+
+
+def test_batch_rename_preview_preserves_extensions_and_rechecks_collisions(world, monkeypatch):
+    _, _, records, history, _ = world
+    photo = records[11]["photo-11"]
+    records[11]["album"] = {"id": "album", "name": "Альбом.2026", "parents": ["folder-11"],
+                            "mimeType": tma.FOLDER, "ownedByMe": True, "capabilities": {"canRename": True}}
+    records[11]["occupied"] = {**photo, "id": "occupied", "name": "photo_001.jpg"}
+    updates = []
+
+    async def folder_rename(uid, folder_id, name):
+        updates.append((uid, folder_id, name))
+
+    monkeypatch.setattr(db, "rename_folder_rows", folder_rename)
+
+    async def go():
+        async with app_client() as client:
+            headers = await sign_in(client, 1, 11)
+            url = "/api/tma/files/rename"
+            ids = ["photo-11", "album"]
+            preview = await client.post(url + "/preview", headers=headers,
+                                        json={"ids": ids, "mode": "number", "prefix": "photo"})
+            entries = (await preview.json())["entries"]
+            assert [row["after"] for row in entries] == ["photo_001.jpg", "photo_002"]
+            assert "занято" in entries[0]["error"]
+            assert "error" not in entries[1]
+            assert photo["name"] == "Фото.jpg"
+
+            preview = await client.post(url + "/preview", headers=headers,
+                                        json={"ids": ids, "mode": "prefix", "prefix": "Отпуск_"})
+            entries = (await preview.json())["entries"]
+            assert all("error" not in item for item in entries)
+            records[11]["occupied"]["name"] = "Отпуск_Альбом.2026"
+            result = await client.post(url, headers=headers, json={"entries": entries})
+            payload = await result.json()
+            assert payload["renamed"] == ["photo-11"]
+            assert "занято" in payload["failed"][0]["error"]
+            assert history[1][0]["files"][0]["name"] == "Отпуск_Фото.jpg"
+            assert records[11]["album"]["name"] == "Альбом.2026"
+
+            records[11]["occupied"]["name"] = "Свободное имя.jpg"
+            result = await client.post(url, headers=headers, json={"entries": entries})
+            payload = await result.json()
+            assert payload["renamed"] == ["album"]
+            assert "Имя изменилось" in payload["failed"][0]["error"]
+            assert updates == [(1, "album", "Отпуск_Альбом.2026")]
+
+    asyncio.run(go())

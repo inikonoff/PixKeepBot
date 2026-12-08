@@ -6,9 +6,9 @@
   <meta name="referrer" content="no-referrer">
   <meta name="color-scheme" content="light dark">
   <title>Файлы PixKeep</title>
-  <link rel="stylesheet" href="/tma/assets/style.css?v=5.51">
+  <link rel="stylesheet" href="/tma/assets/style.css?v=5.52">
   <script src="https://telegram.org/js/telegram-web-app.js"></script>
-  <script src="/tma/assets/app.js?v=5.51" defer></script>
+  <script src="/tma/assets/app.js?v=5.52" defer></script>
 </head>
 <body>
   <main>
@@ -34,6 +34,7 @@
       <div id="selection" hidden>
         <span id="selection-count" aria-live="polite"></span>
         <button id="move-selection" class="secondary" type="button" disabled>Переместить</button>
+        <button id="rename-selection" class="secondary" type="button" disabled>Переименовать</button>
         <button id="trash-selection" class="danger" type="button" disabled>В корзину</button>
       </div>
       <div id="items" class="grid"></div>
@@ -99,6 +100,35 @@
     <div id="destination-folders"></div>
     <button id="destination-more" class="secondary" type="button" hidden>Показать ещё</button>
     <button id="move-here" class="secondary" type="button" disabled>Переместить сюда</button>
+  </dialog>
+  <dialog id="batch-rename" aria-labelledby="batch-rename-title">
+    <div class="sheet-head">
+      <h2 id="batch-rename-title">Пакетное переименование</h2>
+      <button id="close-batch-rename" type="button" aria-label="Закрыть">×</button>
+    </div>
+    <form id="rename-form">
+      <label>Способ
+        <select id="rename-mode">
+          <option value="prefix">Добавить префикс</option>
+          <option value="number">Пронумеровать</option>
+        </select>
+      </label>
+      <label id="rename-prefix-label">Префикс <input id="rename-prefix" maxlength="80" placeholder="Например, отпуск_"></label>
+      <label id="rename-template-label" hidden>Шаблон
+        <select id="rename-template">
+          <option value="">001</option>
+          <option value="img">img_001</option>
+          <option value="pic">pic_001</option>
+          <option value="photo">photo_001</option>
+        </select>
+      </label>
+      <p id="rename-status" role="status"></p>
+      <ol id="rename-preview"></ol>
+      <div class="actions">
+        <button id="preview-rename" class="secondary" type="submit">Предпросмотр</button>
+        <button id="apply-rename" class="secondary" type="button" disabled>Применить</button>
+      </div>
+    </form>
   </dialog>
   <dialog id="prompt" aria-labelledby="prompt-title">
     <form id="prompt-form">

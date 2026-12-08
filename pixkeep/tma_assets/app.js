@@ -36,6 +36,9 @@ let syncing = false;
 let selecting = false;
 const selectedItems = new Map();
 const destination = el("destination");
+const batchRename = el("batch-rename");
+let renameRequest = 0;
+let approvedNames = [];
 let searchQuery = "";
 let destinationRequest = 0;
 let photos = [];
@@ -173,6 +176,7 @@ function updateSelection() {
   el("selection-count").textContent = `Выбрано: ${selectedItems.size}`;
   el("trash-selection").disabled = !selectedItems.size;
   el("move-selection").disabled = !selectedItems.size;
+  el("rename-selection").disabled = !selectedItems.size;
   items.classList.toggle("selecting", selecting);
   for (const row of items.querySelectorAll("[data-item-id]")) {
     if (!selecting) row.removeAttribute("aria-pressed");
@@ -328,6 +332,7 @@ function resetListing() {
   if (viewer.open) viewer.close();
   if (folderLink.open) folderLink.close();
   if (destination.open) destination.close();
+  if (batchRename.open) batchRename.close();
   el("share-folder").hidden = true;
   photos = [];
   thumbnails.clear();
@@ -703,6 +708,82 @@ async function moveSelected(id) {
   }
 }
 
+function clearRenamePreview() {
+  ++renameRequest;
+  approvedNames = [];
+  el("rename-preview").replaceChildren();
+  el("rename-status").textContent = "";
+  el("apply-rename").disabled = true;
+  el("preview-rename").disabled = false;
+  const numbered = el("rename-mode").value === "number";
+  el("rename-template-label").hidden = !numbered;
+  el("rename-prefix-label").hidden = numbered;
+  el("rename-prefix").required = !numbered;
+}
+
+async function previewNames(event) {
+  event.preventDefault();
+  clearRenamePreview();
+  const request = renameRequest;
+  const mode = el("rename-mode").value;
+  const prefix = el(mode === "prefix" ? "rename-prefix" : "rename-template").value;
+  el("preview-rename").disabled = true;
+  el("rename-status").textContent = "Проверяю имена…";
+  try {
+    const result = await api("files/rename/preview", {
+      method: "POST", body: { ids: [...selectedItems.keys()], mode, prefix },
+    });
+    if (request !== renameRequest || !batchRename.open) return;
+    for (const entry of result.entries) {
+      const row = node("li");
+      if (entry.before) row.append(node("span", entry.before));
+      if (entry.after) row.append(node("span", `→ ${entry.after}`));
+      if (entry.error) row.append(node("span", entry.error, "rename-error"));
+      el("rename-preview").append(row);
+    }
+    approvedNames = result.entries.filter((entry) => !entry.error);
+    el("rename-status").textContent = approvedNames.length
+      ? `Можно переименовать: ${approvedNames.length} из ${result.entries.length}.`
+      : "Нет элементов, которые можно переименовать.";
+    el("apply-rename").disabled = !approvedNames.length;
+  } catch (error) {
+    if (request !== renameRequest || !batchRename.open) return;
+    if (error.status === 409 && await syncAccount()) return;
+    el("rename-status").textContent = error.message;
+  } finally {
+    if (request === renameRequest) el("preview-rename").disabled = false;
+  }
+}
+
+async function applyNames() {
+  if (!approvedNames.length) return;
+  const request = ++renameRequest;
+  const entries = approvedNames;
+  el("apply-rename").disabled = true;
+  el("preview-rename").disabled = true;
+  el("rename-form").inert = true;
+  el("rename-status").textContent = "Переименовываю…";
+  try {
+    const result = await api("files/rename", { method: "POST", body: { entries } });
+    if (request !== renameRequest || !batchRename.open) return;
+    if (!result.renamed.length) {
+      el("rename-status").textContent = result.failed.map((entry) => `${entry.name} — ${entry.error}`).join("\n");
+      return;
+    }
+    batchRename.close();
+    const message = [`Переименовано: ${result.renamed.length}.`];
+    for (const entry of result.failed) message.push(`${entry.name} — ${entry.error}`);
+    await reloadCatalog(message.join("\n"));
+  } catch (error) {
+    if (request !== renameRequest || !batchRename.open) return;
+    if (error.status === 409 && await syncAccount()) return;
+    el("rename-status").textContent = error.message;
+  } finally {
+    el("rename-form").inert = false;
+    if (request === renameRequest) el("preview-rename").disabled = false;
+  }
+}
+
 function offerFolderTrash(folder) {
   ask({
     title: "Оставить пустую папку?",
@@ -759,6 +840,7 @@ async function syncAccount(initial = false) {
     el("views").hidden = !account;
     el("search-form").hidden = !account;
     if (destination.open) destination.close();
+    if (batchRename.open) batchRename.close();
     el("more").hidden = true;
     if (account) await openFolder(account.start);
     else notice("Подключите Google Drive в чате через /start, затем вернитесь сюда.");
@@ -780,6 +862,7 @@ async function syncAccount(initial = false) {
       el("views").hidden = true;
       el("search-form").hidden = true;
       if (destination.open) destination.close();
+      if (batchRename.open) batchRename.close();
       el("more").hidden = true;
       notice(error.message, () => syncAccount(true));
     }
@@ -878,6 +961,15 @@ el("move-selection").onclick = () => {
   destination.showModal();
   chooseDestination();
 };
+el("rename-selection").onclick = () => {
+  clearRenamePreview();
+  batchRename.showModal();
+};
+el("close-batch-rename").onclick = () => batchRename.close();
+batchRename.addEventListener("close", clearRenamePreview);
+el("rename-form").addEventListener("submit", previewNames);
+el("rename-form").addEventListener("input", clearRenamePreview);
+el("apply-rename").onclick = applyNames;
 el("close-destination").onclick = () => destination.close();
 el("search-form").addEventListener("submit", (event) => {
   event.preventDefault();
@@ -929,6 +1021,7 @@ async function start() {
     if (prompt.open) prompt.close();
     else if (folderLink.open) folderLink.close();
     else if (destination.open) destination.close();
+    else if (batchRename.open) batchRename.close();
     else if (viewer.open && !photoInfo.hidden) closePhotoInfo();
     else if (viewer.open) viewer.close();
     else if (details.open) details.close();

@@ -3,8 +3,10 @@ import hashlib
 import hmac
 import json
 import logging
+import os
 import re
 import time
+from collections import Counter
 from datetime import date
 from pathlib import Path
 from urllib.parse import parse_qsl, urlsplit, urlunsplit
@@ -15,6 +17,7 @@ from aiohttp import web
 from pixkeep import db, drive_utils
 from pixkeep.config import config
 from pixkeep.drive import DriveClient
+from pixkeep.media import NUMBERED_PREFIXES, numbered_name
 from pixkeep.oauth import TokenRevokedError
 from pixkeep.runtime import get_chat_lock
 
@@ -508,6 +511,124 @@ async def move_selection(request):
     return web.json_response({"moved": moved, "failed": failed})
 
 
+def valid_new_name(name):
+    return isinstance(name, str) and bool(name.strip()) and len(name) <= 255 and not any(ord(ch) < 32 for ch in name)
+
+
+async def sibling_names(drive, parent):
+    names = {}
+    params = {"q": f"'{checked_id(parent)}' in parents and trashed=false",
+              "fields": "nextPageToken,files(id,name)", "pageSize": 1000}
+    while True:
+        result = await drive_json(drive, "files", params)
+        for child in result.get("files", []):
+            names.setdefault(child["name"].casefold(), set()).add(child["id"])
+        page = result.get("nextPageToken")
+        if not page:
+            return names
+        params["pageToken"] = page
+
+
+async def rename_plan(drive, targets, proposed_name):
+    rows = []
+    siblings = {}
+    for number, (item_id, expected) in enumerate(targets, 1):
+        row = {"id": item_id, "before": "", "after": ""}
+        rows.append(row)
+        try:
+            item = await get_item(drive, item_id)
+        except web.HTTPNotFound:
+            row["error"] = "Элемент недоступен."
+            continue
+        row["before"] = item["name"]
+        row["after"] = proposed_name(item, number, expected)
+        row["item"] = item
+        if expected is not None and expected["before"] != item["name"]:
+            row["error"] = "Имя изменилось. Обновите предпросмотр."
+        elif not item.get("capabilities", {}).get("canRename"):
+            row["error"] = "Google Диск не разрешает переименовать этот элемент."
+        elif not valid_new_name(row["after"]):
+            row["error"] = "Имя должно содержать от 1 до 255 символов."
+        elif row["after"] == row["before"]:
+            row["error"] = "Имя не меняется."
+
+    counts = Counter(
+        (parent, row["after"].casefold())
+        for row in rows if "error" not in row
+        for parent in (row["item"].get("parents") or ["root"])
+    )
+    for row in rows:
+        if "error" in row:
+            continue
+        name_key = row["after"].casefold()
+        for parent in (row["item"].get("parents") or ["root"]):
+            if parent not in siblings:
+                siblings[parent] = await sibling_names(drive, parent)
+            if counts[parent, name_key] > 1 or siblings[parent].get(name_key, set()) - {row["id"]}:
+                row["error"] = "В этой папке имя уже занято или повторяется в списке."
+                break
+    return rows
+
+
+async def preview_rename(request):
+    data = await request.json()
+    ids = selection_ids(data)
+    mode, prefix = data.get("mode"), data.get("prefix", "")
+    if not isinstance(prefix, str) or mode not in ("prefix", "number"):
+        raise web.HTTPBadRequest(reason="Выберите способ переименования.")
+    if mode == "prefix" and (not prefix.strip() or len(prefix) > 80 or any(ord(ch) < 32 for ch in prefix)):
+        raise web.HTTPBadRequest(reason="Введите префикс от 1 до 80 символов.")
+    if mode == "number" and prefix not in NUMBERED_PREFIXES:
+        raise web.HTTPBadRequest(reason="Выберите шаблон нумерации.")
+
+    def proposed(item, number, _expected):
+        if mode == "prefix":
+            return prefix + item["name"]
+        extension = "" if item["mimeType"] == FOLDER else os.path.splitext(item["name"])[1]
+        return numbered_name(number, prefix) + extension
+
+    account = await active_account(request)
+    async with DriveClient(account) as drive:
+        rows = await rename_plan(drive, [(item_id, None) for item_id in ids], proposed)
+    return web.json_response({"entries": [{key: value for key, value in row.items() if key != "item"} for row in rows]})
+
+
+async def rename_selection(request):
+    uid = request[USER_ID]
+    data = await request.json()
+    changes = data.get("entries") if isinstance(data, dict) else None
+    if not isinstance(changes, list) or not all(isinstance(row, dict) and isinstance(row.get("before"), str)
+                                               and valid_new_name(row.get("after")) for row in changes):
+        raise web.HTTPBadRequest(reason="Сначала сформируйте предпросмотр.")
+    ids = selection_ids({"ids": [row.get("id") for row in changes]})
+    by_id = {row["id"]: row for row in changes}
+    renamed, failed = [], []
+    async with get_chat_lock(uid):
+        account = await active_account(request)
+        async with DriveClient(account) as drive:
+            rows = await rename_plan(drive, [(item_id, by_id[item_id]) for item_id in ids],
+                                     lambda _item, _number, expected: expected["after"])
+            for row in rows:
+                item_id, after = row["id"], row["after"]
+                error = row.get("error")
+                if not error:
+                    try:
+                        await drive.call(lambda session, token: drive_utils.rename_file(session, token, item_id, after))
+                        if row["item"]["mimeType"] == FOLDER:
+                            await db.rename_folder_rows(uid, item_id, after)
+                        else:
+                            await sync_history(uid, account["id"], row["item"], after)
+                        renamed.append(item_id)
+                    except TokenRevokedError:
+                        error = "Подключите Google Drive заново."
+                    except Exception:
+                        logging.exception("TMA could not rename a selected item")
+                        error = "Не удалось завершить операцию."
+                if error:
+                    failed.append({"id": item_id, "name": row["before"] or "Элемент", "error": error})
+    return web.json_response({"renamed": renamed, "failed": failed})
+
+
 async def mutate(request):
     uid = request[USER_ID]
     action = request.match_info["action"]
@@ -550,7 +671,7 @@ async def mutate(request):
 
 
 def register(app):
-    api = web.Application(middlewares=[api_errors, authenticate], client_max_size=16 * 1024)
+    api = web.Application(middlewares=[api_errors, authenticate], client_max_size=128 * 1024)
     api.router.add_post("/login", login)
     api.router.add_get("/session", session_info)
     api.router.add_get("/folder/{id}", folder)
@@ -560,6 +681,8 @@ def register(app):
     api.router.add_get("/search", search)
     api.router.add_post("/files/delete", trash_selection)
     api.router.add_post("/files/move", move_selection)
+    api.router.add_post("/files/rename/preview", preview_rename)
+    api.router.add_post("/files/rename", rename_selection)
     api.router.add_post(r"/item/{id}/{action:rename|trash|empty-trash}", mutate)
     app.add_subapp("/api/tma", api)
     app.router.add_get("/tma/", serve_index)
