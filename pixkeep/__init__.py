@@ -1,2 +1,2 @@
 """PixKeep Bot package. Entry point: main.py in the repository root."""
-VERSION = "5.50"  # bump on every change; check via /version to confirm what's actually deployed
+VERSION = "5.51"  # bump on every change; check via /version to confirm what's actually deployed

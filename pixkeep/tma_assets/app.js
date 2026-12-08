@@ -166,19 +166,17 @@ function folderCreatedLabel(timestamp) {
 
 function updateSelection() {
   const toggle = el("select-items");
-  toggle.hidden = !items.querySelector('[data-selectable="true"]');
+  toggle.hidden = !items.querySelector("[data-item-id]");
   toggle.textContent = selecting ? "Готово" : "Выбрать";
   toggle.setAttribute("aria-pressed", String(selecting));
   el("selection").hidden = !selecting;
   el("selection-count").textContent = `Выбрано: ${selectedItems.size}`;
-  const selected = [...selectedItems.values()];
-  el("trash-selection").disabled = !selected.length || selected.some((item) => !item.canTrash);
-  el("move-selection").disabled = !selected.length || selected.some((item) => !item.canMove);
+  el("trash-selection").disabled = !selectedItems.size;
+  el("move-selection").disabled = !selectedItems.size;
   items.classList.toggle("selecting", selecting);
   for (const row of items.querySelectorAll("[data-item-id]")) {
     if (!selecting) row.removeAttribute("aria-pressed");
     else row.setAttribute("aria-pressed", String(selectedItems.has(row.dataset.itemId)));
-    row.disabled = selecting && row.dataset.selectable !== "true";
   }
 }
 
@@ -226,7 +224,6 @@ function tile(item) {
   });
   row.className = "item";
   row.dataset.itemId = item.id;
-  row.dataset.selectable = String(Boolean(item.canTrash || item.canMove));
   row.setAttribute("aria-label", item.name);
   const visual = node("span", "", "visual");
   visual.setAttribute("aria-hidden", "true");

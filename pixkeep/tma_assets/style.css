@@ -165,10 +165,9 @@ body:has(#photo-viewer[open]) { overflow: hidden; }
   width: 1.35rem; height: 1.35rem; border-radius: 50%; place-items: center;
   font-size: .85rem; background: var(--surface); color: transparent; border: 1px solid var(--accent);
 }
-.selecting .item[data-selectable="true"] .selection-mark { display: grid; }
+.selecting .item .selection-mark { display: grid; }
 .selecting .item[aria-pressed="true"] { border-color: var(--accent); }
 .selecting .item[aria-pressed="true"] .selection-mark { background: var(--accent); color: var(--on-accent); }
-.selecting .item:disabled { cursor: default; }
 #notice p { white-space: pre-line; }
 
 #search-form {
