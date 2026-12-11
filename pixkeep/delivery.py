@@ -35,7 +35,7 @@ from pixkeep.media import NUMBERED_PREFIXES, numbered_name
 from pixkeep.oauth import TokenRevokedError, build_auth_url
 from pixkeep.runtime import LOCAL_TZ, bot, heartbeat
 
-UPLOAD_CONCURRENCY = 4
+UPLOAD_CONCURRENCY = 2   # small host; uploads stream from disk, but exiftool/Pillow run alongside
 _folder_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
 
