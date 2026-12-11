@@ -27,6 +27,11 @@ class TokenRevokedError(Exception):
     """Refresh token is no longer valid (access revoked / expired)."""
 
 
+class TokenRefreshFailed(RuntimeError):
+    """Google refused to refresh the token for another reason (not a revoke).
+    A RuntimeError, not a ValueError: callers treat ValueError as "bad input"."""
+
+
 def _purge_states() -> None:
     now = time.monotonic()
     for k in [k for k, (_, t) in pending_states.items() if now - t > STATE_TTL]:
@@ -105,7 +110,7 @@ async def refresh_access_token(refresh_token: str) -> dict:
             if resp.status != 200 or "access_token" not in payload:
                 if payload.get("error") == "invalid_grant":
                     raise TokenRevokedError("Google access was revoked or expired")
-                raise ValueError(f"Token refresh failed: {payload}")
+                raise TokenRefreshFailed(f"Token refresh failed: {payload}")
     return {
         "access_token": payload["access_token"],
         # Google normally does NOT return a new refresh_token on refresh —

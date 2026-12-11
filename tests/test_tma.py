@@ -476,3 +476,135 @@ def test_batch_rename_preview_preserves_extensions_and_rechecks_collisions(world
             assert updates == [(1, "album", "Отпуск_Альбом.2026")]
 
     asyncio.run(go())
+
+
+# ------------------------------------------------ sessions and error mapping ---
+def test_session_is_renewed_but_has_an_absolute_limit(world):
+    async def go():
+        async with app_client() as client:
+            first = await (await client.post("/api/tma/login", json={"initData": signed_data(1)})).json()
+            headers = {"Authorization": "Bearer " + first["token"]}
+            renewed = await (await client.post("/api/tma/refresh", headers=headers)).json()
+            assert renewed["expiresAt"] >= first["expiresAt"]
+            assert (await client.get("/api/tma/session",
+                                     headers={"Authorization": "Bearer " + renewed["token"]})).status == 200
+            # a token cannot be renewed past the 12 hours from the Telegram login
+            now = int(time.time())
+            late = tma.issue_token(1, now - tma.SESSION_MAX_SECONDS + 600, now)
+            assert late["expiresAt"] == now + 600
+            assert late["expiresAt"] < now + tma.SESSION_SECONDS
+            # ...and one whose login is older than that is refused even with a valid signature
+            old_payload = f"1.{now + 3600}.{now - tma.SESSION_MAX_SECONDS - 1}"
+            old = f"{old_payload}.{tma.sign_session(old_payload)}"
+            assert (await client.post("/api/tma/refresh", headers={"Authorization": "Bearer " + old})).status == 401
+            # no token, a tampered token and the old two-part format are all refused
+            assert (await client.post("/api/tma/refresh")).status == 401
+            forged = first["token"][:-1] + ("0" if first["token"][-1] != "0" else "1")
+            assert (await client.post("/api/tma/refresh", headers={"Authorization": "Bearer " + forged})).status == 401
+            legacy_payload = f"1.{now + 3600}"
+            legacy = f"{legacy_payload}.{tma.sign_session(legacy_payload)}"
+            assert (await client.get("/api/tma/session", headers={"Authorization": "Bearer " + legacy})).status == 401
+
+    asyncio.run(go())
+
+
+def test_google_rate_limit_is_not_reported_as_missing(monkeypatch):
+    seen = {}
+
+    async def google(request):
+        status, body = seen["answer"]
+        return web.Response(status=status, text=body)
+
+    class Drive:
+        async def call(self, fn):
+            import aiohttp
+            async with aiohttp.ClientSession() as session:
+                return await fn(session, "token")
+
+    async def go():
+        app = web.Application()
+        app.router.add_get("/files", google)
+        async with TestClient(TestServer(app)) as client:
+            monkeypatch.setattr(drive_utils, "API", str(client.make_url("")).rstrip("/"))
+            outcomes = {}
+            for name, answer in {"rate": (403, '{"error":{"errors":[{"reason":"userRateLimitExceeded"}]}}'),
+                                 "denied": (403, '{"error":{"errors":[{"reason":"insufficientFilePermissions"}]}}'),
+                                 "missing": (404, "{}")}.items():
+                seen["answer"] = answer
+                try:
+                    await tma.drive_json(Drive(), "files", {})
+                except web.HTTPException as exc:
+                    outcomes[name] = exc.status
+            return outcomes
+
+    assert asyncio.run(go()) == {"rate": 429, "denied": 404, "missing": 404}
+
+
+def test_error_middleware_separates_busy_google_from_bad_requests():
+    async def busy(_request):
+        raise drive_utils.DriveHTTPError(429, "slow down")
+
+    async def broken(_request):
+        raise drive_utils.DriveHTTPError(500, "boom")
+
+    async def bad_json(request):
+        await request.json()
+
+    async def bug(_request):
+        raise ValueError("a bug inside a handler")
+
+    async def go():
+        app = web.Application(middlewares=[tma.api_errors])
+        for name, handler in {"busy": busy, "broken": broken, "bad_json": bad_json, "bug": bug}.items():
+            app.router.add_post(f"/{name}", handler)
+        async with TestClient(TestServer(app)) as client:
+            result = {}
+            for name in ("busy", "broken", "bad_json", "bug"):
+                response = await client.post(f"/{name}", data=b"{not json")
+                result[name] = (response.status, (await response.json())["error"])
+            return result
+
+    result = asyncio.run(go())
+    assert result["busy"] == (429, tma.BUSY)
+    assert result["broken"][0] == 502
+    assert result["bad_json"] == (400, "Некорректный запрос.")
+    assert result["bug"][0] == 400
+
+
+def test_last_file_takes_the_service_list_with_it(world):
+    _, _, records, histories, _ = world
+    records[11]["list-11"] = {"id": "list-11", "name": "upload_list.txt", "mimeType": "text/plain",
+                              "ownedByMe": True, "parents": ["folder-11"], "capabilities": {"canTrash": True}}
+    histories[1][0]["files"].append({"id": "list-11", "name": "upload_list.txt", "report": True})
+
+    async def go():
+        async with app_client() as client:
+            headers = await sign_in(client, 1, 11)
+            assert (await client.post("/api/tma/item/photo-11/trash", headers=headers)).status == 200
+
+    asyncio.run(go())
+    assert histories[1] == []                              # no "0 files" row left in «Мои загрузки»
+    assert records[11]["list-11"]["trashed"]               # the txt list went with the last file
+
+
+def test_service_list_stays_while_other_files_or_a_comment_remain(world):
+    _, _, records, histories, _ = world
+    records[11]["list-11"] = {"id": "list-11", "name": "upload_list.txt", "mimeType": "text/plain",
+                              "ownedByMe": True, "parents": ["folder-11"], "capabilities": {"canTrash": True}}
+    records[11]["photo-b"] = {"id": "photo-b", "name": "B.jpg", "mimeType": "image/jpeg", "ownedByMe": True,
+                              "parents": ["folder-11"], "size": "5", "capabilities": {"canTrash": True}}
+    histories[1][0]["files"] += [{"id": "photo-b", "name": "B.jpg"},
+                                 {"id": "list-11", "name": "upload_list.txt", "report": True}]
+
+    async def go():
+        async with app_client() as client:
+            headers = await sign_in(client, 1, 11)
+            assert (await client.post("/api/tma/item/photo-11/trash", headers=headers)).status == 200
+            assert [f["id"] for f in histories[1][0]["files"]] == ["photo-b", "list-11"]
+            assert not records[11]["list-11"].get("trashed")
+            histories[1][0]["comment"] = "keep me"
+            assert (await client.post("/api/tma/item/photo-b/trash", headers=headers)).status == 200
+
+    asyncio.run(go())
+    assert len(histories[1]) == 1 and histories[1][0]["comment"] == "keep me"
+    assert not records[11]["list-11"].get("trashed")

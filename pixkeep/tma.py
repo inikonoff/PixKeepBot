@@ -1,4 +1,5 @@
 """Telegram Mini App and its account-scoped Drive API."""
+import contextlib
 import hashlib
 import hmac
 import json
@@ -23,8 +24,12 @@ from pixkeep.runtime import get_chat_lock
 
 ASSETS = Path(__file__).with_name("tma_assets")
 USER_ID = web.RequestKey("tma_user_id", int)
-SESSION_SECONDS = 3600
+SESSION_STARTED = web.RequestKey("tma_session_started", int)
+SESSION_SECONDS = 3600              # one token; the app renews it while it is in use
+SESSION_MAX_SECONDS = 12 * 3600     # absolute limit: after that Telegram has to log in again
 INIT_SECONDS = 600
+BUSY = "Google Диск просит подождать. Повторите через минуту."
+RATE_LIMIT = re.compile(r"ratelimitexceeded|dailylimitexceeded", re.IGNORECASE)
 FOLDER = "application/vnd.google-apps.folder"
 ROOT = {"id": "root", "name": "Папки PixKeep", "mimeType": FOLDER}
 ID = re.compile(r"[A-Za-z0-9_-]{1,256}")
@@ -63,6 +68,14 @@ def sign_session(payload: str) -> str:
     return hmac.new(config.BOT_TOKEN.encode(), f"pixkeep-tma:{payload}".encode(), hashlib.sha256).hexdigest()
 
 
+def issue_token(uid: int, started: int, now: int) -> dict:
+    """Token `uid.expiry.started.signature`. `started` is when the Telegram login
+    happened; a renewed token keeps it, so a session can't outlive SESSION_MAX_SECONDS."""
+    expiry = min(now + SESSION_SECONDS, started + SESSION_MAX_SECONDS)
+    payload = f"{uid}.{expiry}.{started}"
+    return {"token": f"{payload}.{sign_session(payload)}", "expiresAt": expiry}
+
+
 async def login(request):
     data = await request.json()
     try:
@@ -71,8 +84,14 @@ async def login(request):
         raise web.HTTPUnauthorized(reason="Откройте PixKeep из меню Telegram.")
     if uid not in config.ADMIN_IDS:
         raise web.HTTPForbidden(reason="Доступ к PixKeep закрыт.")
-    payload = f"{uid}.{int(time.time()) + SESSION_SECONDS}"
-    return web.json_response({"token": f"{payload}.{sign_session(payload)}"})
+    now = int(time.time())
+    return web.json_response(issue_token(uid, now, now))
+
+
+async def refresh(request):
+    """Renews a still-valid token (the app calls it before the old one expires)."""
+    now = int(time.time())
+    return web.json_response(issue_token(request[USER_ID], request[SESSION_STARTED], now))
 
 
 @web.middleware
@@ -83,7 +102,17 @@ async def api_errors(request, handler):
         response = web.json_response({"error": exc.reason}, status=exc.status)
     except TokenRevokedError:
         response = web.json_response({"error": "Подключите Google Drive заново через /accounts в боте."}, status=403)
+    except drive_utils.DriveHTTPError as exc:
+        if exc.status == 429:
+            response = web.json_response({"error": BUSY}, status=429)
+        else:
+            logging.exception("TMA request failed")
+            response = web.json_response({"error": "Не удалось выполнить запрос. Попробуйте ещё раз."}, status=502)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        response = web.json_response({"error": "Некорректный запрос."}, status=400)
     except (ValueError, TypeError):
+        # Unexpected: a bug is more likely than bad input, so leave a trace in the log.
+        logging.exception("TMA request rejected as malformed")
         response = web.json_response({"error": "Некорректный запрос."}, status=400)
     except Exception:
         logging.exception("TMA request failed")
@@ -99,10 +128,10 @@ async def authenticate(request, handler):
         return await handler(request)
     try:
         scheme, value = request.headers.get("Authorization", "").split(" ", 1)
-        user, expiry, digest = value.split(".")
-        uid = int(user)
-        valid = (scheme == "Bearer" and int(expiry) >= int(time.time())
-                 and hmac.compare_digest(sign_session(f"{user}.{expiry}"), digest))
+        user, expiry, started, digest = value.split(".")
+        uid, now = int(user), int(time.time())
+        valid = (scheme == "Bearer" and int(expiry) >= now and int(started) + SESSION_MAX_SECONDS >= now
+                 and hmac.compare_digest(sign_session(f"{user}.{expiry}.{started}"), digest))
     except ValueError:
         valid = False
     if not valid:
@@ -110,6 +139,7 @@ async def authenticate(request, handler):
     if uid not in config.ADMIN_IDS:
         raise web.HTTPForbidden(reason="Доступ к PixKeep закрыт.")
     request[USER_ID] = uid
+    request[SESSION_STARTED] = int(started)
     return await handler(request)
 
 
@@ -139,6 +169,8 @@ async def drive_json(drive, path, params):
     async def run(session, token):
         async with session.get(f"{drive_utils.API}/{path}", params=params,
                                headers=drive_utils._headers(token)) as response:
+            if response.status == 403 and RATE_LIMIT.search(await response.text()):
+                raise web.HTTPTooManyRequests(reason=BUSY)
             if response.status in (403, 404):
                 raise web.HTTPNotFound(reason="Файл или папка недоступны.")
             await drive_utils._check(response)
@@ -344,17 +376,24 @@ async def image(request):
         return await drive.call(fetch)
 
 
-async def sync_history(uid, account_id, item, name=None):
+async def sync_history(uid, account_id, item, name=None, drive=None):
+    """Keeps «Мои загрузки» in step with a rename (name given) or a removal from a
+    folder (name None). When removal leaves only the service txt list, the row is
+    dropped and, with `drive`, the txt goes to the trash with the last file — the
+    same as deleting it in the bot, so no empty "0 ф." row is left behind."""
     for parent in item.get("parents", []):
         for row in await db.list_uploads_by_folder(uid, parent):
             if row["account_id"] != account_id or not any(f["id"] == item["id"] for f in row["files"]):
                 continue
             files = [f if f["id"] != item["id"] else {**f, "name": name}
                      for f in row["files"] if name is not None or f["id"] != item["id"]]
-            if files or row.get("comment"):
+            if row.get("comment") or any(not f.get("report") for f in files):
                 await db.update_upload(uid, row["id"], files=files)
             else:
                 await db.delete_upload(uid, row["id"])
+                for leftover in files if drive else ():
+                    with contextlib.suppress(Exception):
+                        await drive.call(lambda s, t: drive_utils.trash_file(s, t, leftover["id"]))
 
 
 async def empty_folder(drive, folder_id):
@@ -443,7 +482,7 @@ async def trash_selection(request):
                     if is_folder:
                         await clear_folder_history(uid, account, tree)
                     else:
-                        await sync_history(uid, account["id"], item)
+                        await sync_history(uid, account["id"], item, drive=drive)
                     moved.append(item_id)
                 except web.HTTPException as exc:
                     failed.append({"id": item_id, "name": name, "error": exc.reason})
@@ -499,7 +538,7 @@ async def move_selection(request):
                             raise web.HTTPForbidden(reason="Google Диск не разрешает переместить этот элемент.")
                         await drive.call(lambda s, t: drive_utils.move_file(s, t, item_id, destination_id, parents))
                         if item["mimeType"] != FOLDER:
-                            await sync_history(uid, account["id"], {**item, "parents": parents})
+                            await sync_history(uid, account["id"], {**item, "parents": parents}, drive=drive)
                     moved.append(item_id)
                 except web.HTTPException as exc:
                     failed.append({"id": item_id, "name": name, "error": exc.reason})
@@ -641,7 +680,8 @@ async def mutate(request):
             if item_id == "root" or is_folder != (action == "empty-trash"):
                 raise web.HTTPBadRequest(reason="Действие недоступно для этого элемента.")
             if action == "rename":
-                name = (await request.json()).get("name", "")
+                body = await request.json()
+                name = body.get("name", "") if isinstance(body, dict) else ""
                 name = name.strip() if isinstance(name, str) else ""
                 if not name or len(name) > 255 or any(ord(ch) < 32 for ch in name):
                     raise web.HTTPBadRequest(reason="Введите имя от 1 до 255 символов.")
@@ -658,7 +698,7 @@ async def mutate(request):
             if is_folder:
                 await clear_folder_history(uid, account, {item_id})
                 return web.json_response({"ok": True})
-            await sync_history(uid, account["id"], item)
+            await sync_history(uid, account["id"], item, drive=drive)
             for parent_id in item.get("parents", []):
                 try:
                     parent = await get_item(drive, parent_id)
@@ -673,6 +713,7 @@ async def mutate(request):
 def register(app):
     api = web.Application(middlewares=[api_errors, authenticate], client_max_size=128 * 1024)
     api.router.add_post("/login", login)
+    api.router.add_post("/refresh", refresh)
     api.router.add_get("/session", session_info)
     api.router.add_get("/folder/{id}", folder)
     api.router.add_post("/folder/{id}/share", share_folder)

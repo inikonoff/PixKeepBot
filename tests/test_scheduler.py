@@ -519,3 +519,17 @@ def test_queue_summary_has_one_copy_button_for_repeated_folder(world):
     (row,) = bot.markups[-1].inline_keyboard
     assert row[0].text == "📋 Копировать ссылку"
     assert row[0].copy_text.text == link
+
+
+def test_cleared_upload_time_does_not_crash_the_run(world):
+    store, bot, uploads, fail = world
+
+    async def go():
+        await store.queue_add(1, 1, "T", [r.to_dict() for r in _refs(1, 1)], account_email="user1@x.y")
+        await store.set_queue_state(1, 1, next_tick_at=None, flush=False)
+        store.settings["deferred_deadline"] = ""
+        await scheduler._plan_after_run(1, 1, datetime.now(timezone.utc))
+        return await store.get_queue_state(1)
+
+    state = asyncio.run(go())
+    assert state["next_tick_at"] is None and not any("остановилось" in t for t in bot.sent)

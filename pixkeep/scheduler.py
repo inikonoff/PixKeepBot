@@ -319,7 +319,11 @@ async def _plan_after_run(telegram_id: int, chat_id: int, started: datetime) -> 
                                      next_tick_at=(datetime.now(timezone.utc) + RETRY_DELAY).isoformat())
         else:
             settings = await db.get_settings(telegram_id)
-            await _schedule(telegram_id, chat_id, settings["deferred_deadline"], settings["deferred_random_window"])
+            if parse_hhmm(settings["deferred_deadline"]):
+                await _schedule(telegram_id, chat_id, settings["deferred_deadline"],
+                                settings["deferred_random_window"])
+            else:   # the time was cleared meanwhile: wait until a new one is set
+                await db.set_queue_state(telegram_id, chat_id, next_tick_at=None, flush=False)
         await refresh_status(telegram_id, chat_id)
 
 
