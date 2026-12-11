@@ -27,7 +27,9 @@ from pixkeep.pipeline import prepare_batch
 from pixkeep.runtime import LOCAL_TZ, bot, get_chat_lock
 
 MAX_ATTEMPTS = 3
+RETRY_DELAY = timedelta(minutes=10)   # pause before files that failed are tried again
 WINDOW_RADIUS = timedelta(minutes=15)
+EXIF_SAMPLE = 3                       # files downloaded at enqueue time just to read the capture date
 
 
 def parse_hhmm(value: str | None) -> tuple[int, int] | None:
@@ -62,6 +64,15 @@ def plan_next(now: datetime, upload_time: str, random_window: bool = False) -> d
 
 _tasks: dict[int, asyncio.Task] = {}
 _wake: dict[int, asyncio.Event] = {}
+_skip_quota: set[int] = set()   # «Загрузить всё равно»: the next run ignores the free-space estimate
+
+
+def _exif_sample(refs: list[MediaRef], n: int = EXIF_SAMPLE) -> list[MediaRef]:
+    """A few files spread over the batch (first, middle, last): enough to read the
+    capture date for the folder name without downloading everything twice."""
+    if len(refs) <= n:
+        return refs
+    return [refs[round(i * (len(refs) - 1) / (n - 1))] for i in range(n)]
 
 
 def _utc(iso: str | None) -> datetime | None:
@@ -96,11 +107,11 @@ async def enqueue(telegram_id: int, chat_id: int, refs: list[MediaRef], folder_n
         return
     try:
         if folder_name is None:
-            # Capture dates are inside the files. Read metadata now, but leave
-            # the actual processing and Drive upload for the scheduled run.
+            # Capture dates are inside the files. Read the metadata of a few of them
+            # now; the actual processing and Drive upload wait for the scheduled run.
             work_dir = os.path.join(config.TEMP_DIR, str(chat_id), uuid.uuid4().hex)
             try:
-                batch = await prepare_batch(refs, {
+                batch = await prepare_batch(_exif_sample(refs), {
                     **settings, "clean_metadata": False, "photo_fix": "off",
                 }, work_dir)
                 folder_name = pick_folder_date(batch.exif_dates, [r.date for r in refs]).strftime("%d.%m.%y")
@@ -167,8 +178,11 @@ async def flush_now(telegram_id: int, chat_id: int) -> None:
     _wake[telegram_id].set()
 
 
-async def resume(telegram_id: int, chat_id: int) -> None:
-    """Retry a run that already reached its scheduled time."""
+async def resume(telegram_id: int, chat_id: int, force: bool = False) -> None:
+    """Retry a run that already reached its scheduled time. force: skip the
+    free-space estimate (it counts duplicates, which won't take any space)."""
+    if force:
+        _skip_quota.add(telegram_id)
     await flush_now(telegram_id, chat_id)
 
 
@@ -209,14 +223,11 @@ async def _loop(telegram_id: int) -> None:
                     await refresh_status(telegram_id, chat_id)
                     continue
                 delay = (when - datetime.now(timezone.utc)).total_seconds()
-                if delay <= 0:
-                    await _tick(telegram_id, chat_id, entries)
-                    if not await db.queue_list(telegram_id):
-                        await _finish(telegram_id, await db.get_queue_state(telegram_id))
-                        return
-                    continue
-            with contextlib.suppress(asyncio.TimeoutError):
-                await asyncio.wait_for(event.wait(), timeout=delay)
+            if delay > 0:
+                with contextlib.suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(event.wait(), timeout=delay)
+                continue
+            await _run(telegram_id, chat_id)
     except asyncio.CancelledError:
         raise
     except Exception:
@@ -228,9 +239,45 @@ async def _loop(telegram_id: int) -> None:
                                        disable_notification=True)
 
 
-async def _tick(telegram_id: int, chat_id: int, entries: list[dict]) -> None:
-    accounts = {}
-    grouped = {}
+async def _run(telegram_id: int, chat_id: int) -> None:
+    """One scheduled run over a snapshot of the queue. The chat lock is held for
+    one batch at a time, not for the whole run: settings, «Загрузить всё
+    сейчас», the Mini App and newly arriving files get their turn in between."""
+    started = datetime.now(timezone.utc)
+    accounts: dict = {}
+    async with get_chat_lock(chat_id):
+        state = await db.get_queue_state(telegram_id) or {}
+        when = _utc(state.get("next_tick_at"))
+        if state.get("paused") or when is None or when > started:
+            return   # rescheduled or paused while waiting for the lock
+        snapshot = await db.queue_list(telegram_id)
+        if not await _fits_on_drive(telegram_id, chat_id, snapshot, accounts):
+            return
+    for entry in snapshot:
+        async with get_chat_lock(chat_id):
+            if not any(e["id"] == entry["id"] for e in await db.queue_list(telegram_id)):
+                continue
+            account = accounts.get(entry.get("account_email"))
+            try:
+                await _process_entry(telegram_id, entry["chat_id"], account, entry)
+            except TokenRevokedError:
+                await _pause(telegram_id, chat_id, texts.queue_revoked(), reconnect=True)
+                return
+            except ParentFolderMissing as e:
+                await _pause(telegram_id, chat_id, texts.parent_missing(str(e), queued=True))
+                return
+            except DestinationMissing as e:
+                await _pause(telegram_id, chat_id, texts.queue_destination_missing(str(e)))
+                return
+            except Exception as e:
+                logging.exception("scheduled batch failed")
+                await _retry_or_drop(entry["chat_id"], entry, entry["files"], str(e))
+    await _plan_after_run(telegram_id, chat_id, started)
+
+
+async def _fits_on_drive(telegram_id: int, chat_id: int, entries: list[dict], accounts: dict) -> bool:
+    """Resolves every account used by the queue and checks the free space;
+    pauses the queue (and returns False) if something is wrong."""
     needed = {}
     for entry in entries:
         email = entry.get("account_email")
@@ -240,33 +287,44 @@ async def _tick(telegram_id: int, chat_id: int, entries: list[dict]) -> None:
         account = accounts[email]
         if account is None:
             await _pause(telegram_id, chat_id, texts.queue_no_account(email))
-            return
-        grouped[account["id"]] = account
+            return False
         needed[account["id"]] = needed.get(account["id"], 0) + sum(f.get("size") or 0 for f in entry["files"])
-
-    for account_id, account in grouped.items():
-        need = needed[account_id]
+    if telegram_id in _skip_quota:
+        _skip_quota.discard(telegram_id)
+        return True
+    for account in {a["id"]: a for a in accounts.values()}.values():
+        need = needed.get(account["id"], 0)
         q = await account_quota(account, fresh=True)
         if q and q[1] and q[0] + need > q[1]:
-            await _pause(telegram_id, chat_id, texts.queue_no_space(account["email"], max(q[1] - q[0], 0), need))
-            return
+            await _pause(telegram_id, chat_id,
+                         texts.queue_no_space(account["email"], max(q[1] - q[0], 0), need), force=True)
+            return False
+    return True
 
-    for entry in entries:
-        account = accounts[entry.get("account_email")]
-        try:
-            await _process_entry(telegram_id, entry["chat_id"], account, entry)
-        except TokenRevokedError:
-            await _pause(telegram_id, chat_id, texts.queue_revoked(), reconnect=True)
+
+async def _plan_after_run(telegram_id: int, chat_id: int, started: datetime) -> None:
+    """What happens after a run: failed files are retried after RETRY_DELAY, batches
+    that arrived during the run follow the normal schedule. A schedule someone
+    set while the run was in progress («Загрузить всё сейчас», a new time) wins."""
+    async with get_chat_lock(chat_id):
+        remaining = await db.queue_list(telegram_id)
+        state = await db.get_queue_state(telegram_id) or {}
+        if not remaining or state.get("paused"):
             return
-        except ParentFolderMissing as e:
-            await _pause(telegram_id, chat_id, texts.parent_missing(str(e), queued=True))
+        planned = _utc(state.get("next_tick_at"))
+        if planned and planned > started:
             return
-        except DestinationMissing as e:
-            await _pause(telegram_id, chat_id, texts.queue_destination_missing(str(e)))
-            return
-        except Exception as e:
-            logging.exception("scheduled batch failed")
-            await _retry_or_drop(entry["chat_id"], entry, entry["files"], str(e))
+        if any(e["attempts"] for e in remaining):
+            await db.set_queue_state(telegram_id, chat_id, flush=True,
+                                     next_tick_at=(datetime.now(timezone.utc) + RETRY_DELAY).isoformat())
+        else:
+            settings = await db.get_settings(telegram_id)
+            if parse_hhmm(settings["deferred_deadline"]):
+                await _schedule(telegram_id, chat_id, settings["deferred_deadline"],
+                                settings["deferred_random_window"])
+            else:   # the time was cleared meanwhile: wait until a new one is set
+                await db.set_queue_state(telegram_id, chat_id, next_tick_at=None, flush=False)
+        await refresh_status(telegram_id, chat_id)
 
 
 async def _process_entry(telegram_id: int, chat_id: int, account: dict, entry: dict) -> None:
@@ -284,8 +342,7 @@ async def _process_entry(telegram_id: int, chat_id: int, account: dict, entry: d
         ok_ids = {r["message_id"] for r in (out.succeeded if out else [])}
         left = [f for f in entry["files"] if f["message_id"] not in ok_ids]
         if out and out.succeeded:
-            state = await db.get_queue_state(telegram_id)
-            await _add_summary(telegram_id, state["chat_id"], out, batch)
+            await _add_summary(telegram_id, chat_id, out, batch)
         if left:
             reasons = "; ".join(f"{n}: {r}" for n, r in batch.skipped[:3]) or "ошибка загрузки"
             await _retry_or_drop(chat_id, {**entry, "folder_name": folder}, left, reasons)
@@ -318,9 +375,12 @@ async def _add_summary(telegram_id: int, chat_id: int, out, batch) -> None:
     await db.set_queue_state(telegram_id, chat_id, summary=summary)
 
 
-async def _pause(telegram_id: int, chat_id: int, text: str, reconnect: bool = False) -> None:
+async def _pause(telegram_id: int, chat_id: int, text: str, reconnect: bool = False,
+                 force: bool = False) -> None:
     await db.set_queue_state(telegram_id, chat_id, paused=True, next_tick_at=None, flush=False)
     rows = [[InlineKeyboardButton(text="▶️ Продолжить очередь", callback_data="q:go")]]
+    if force:
+        rows.append([InlineKeyboardButton(text="⚠️ Загрузить всё равно", callback_data="q:force")])
     if reconnect:
         rows = reconnect_keyboard(telegram_id).inline_keyboard + rows
     await bot.send_message(chat_id, text, parse_mode="HTML",
@@ -338,7 +398,9 @@ def _copy_folder_links(folders: list[tuple[str, str]]) -> InlineKeyboardMarkup:
     ])
 
 
-async def _finish(telegram_id: int, state: dict) -> None:
+async def _finish(telegram_id: int, state: dict | None) -> None:
+    if not state:
+        return
     chat_id = state["chat_id"]
     with contextlib.suppress(Exception):
         if state.get("status_message_id"):

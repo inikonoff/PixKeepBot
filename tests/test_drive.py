@@ -1,7 +1,9 @@
 """Drive code against a fake Drive server (aiohttp test server, no Google)."""
 import asyncio
+import hashlib
 import json
 import re
+import tracemalloc
 
 import pytest
 from aiohttp import web
@@ -19,6 +21,11 @@ class FakeDrive:
         self.public = set()
         self.calls = []
         self._n = 0
+        self.sessions = {}                   # resumable upload sessions: id -> (metadata, declared size)
+        self.reject_resumable = None         # status to answer to opening a resumable session
+        self.reject_patch = None             # status to answer to a streamed content replace
+        self.fail_put_once = False           # 503 on the first byte transfer of a session
+        self.resumable_done = self.multipart_done = 0
 
     def _new_id(self):
         self._n += 1
@@ -27,6 +34,10 @@ class FakeDrive:
     @web.middleware
     async def mw(self, request, handler):
         self.calls.append((request.method, request.path))
+        if request.path.startswith("/upload/session/"):
+            # the session URI is pre-authorized: the client must not send the token there
+            assert "Authorization" not in request.headers
+            return await handler(request)
         if request.headers.get("Authorization") != f"Bearer {self.token}":
             return web.Response(status=401)
         if request.path in self.fail_first:
@@ -64,14 +75,46 @@ class FakeDrive:
         return web.json_response({"id": request.match_info["fid"], "trashed": f.get("trashed", False)})
 
     async def upload(self, request):
-        import hashlib
+        if request.query.get("uploadType") == "resumable":
+            if self.reject_resumable:
+                return web.Response(status=self.reject_resumable, text="resumable rejected")
+            meta = await request.json()
+            sid = f"s{len(self.sessions) + 1}"
+            self.sessions[sid] = (meta, int(request.headers["X-Upload-Content-Length"]))
+            return web.Response(headers={"Location": str(request.url.origin()) + f"/upload/session/{sid}"})
         reader = await request.multipart()
         meta = json.loads(await (await reader.next()).text())
         body = await (await reader.next()).read()
         fid = self._new_id()
         self.files[fid] = {"name": meta["name"], "parents": meta["parents"], "mime": "file",
                            "md5": hashlib.md5(body).hexdigest()}
+        self.multipart_done += 1
         return web.json_response({"id": fid})
+
+    async def session_put(self, request):
+        if self.fail_put_once:
+            self.fail_put_once = False
+            return web.Response(status=503)
+        meta, declared = self.sessions[request.match_info["sid"]]
+        assert int(request.headers["Content-Length"]) == declared
+        digest, received = hashlib.md5(), 0
+        async for chunk in request.content.iter_chunked(64 * 1024):   # never hold the whole body
+            digest.update(chunk)
+            received += len(chunk)
+        assert received == declared
+        fid = self._new_id()
+        self.files[fid] = {"name": meta["name"], "parents": meta["parents"], "mime": "file",
+                           "md5": digest.hexdigest()}
+        self.resumable_done += 1
+        return web.json_response({"id": fid})
+
+    async def patch_media(self, request):
+        if self.reject_patch:                       # refuse once, accept the retry
+            status, self.reject_patch = self.reject_patch, None
+            return web.Response(status=status)
+        body = await request.read()
+        self.files[request.match_info["fid"]]["md5"] = hashlib.md5(body).hexdigest()
+        return web.json_response({"id": request.match_info["fid"]})
 
     async def permissions(self, request):
         assert await request.json() == {"type": "anyone", "role": "reader"}
@@ -84,6 +127,8 @@ class FakeDrive:
         app.router.add_post("/drive/v3/files", self.create)
         app.router.add_get("/drive/v3/files/{fid}", self.get_file)
         app.router.add_post("/upload/drive/v3/files", self.upload)
+        app.router.add_put("/upload/session/{sid}", self.session_put)
+        app.router.add_patch("/upload/drive/v3/files/{fid}", self.patch_media)
         app.router.add_post("/drive/v3/files/{fid}/permissions", self.permissions)
         return app
 
@@ -304,3 +349,96 @@ def test_numbered_duplicate_is_retryable_if_its_upload_failed(tmp_path, monkeypa
     results, _, _ = asyncio.run(_with_server(fake, monkeypatch, lambda: delivery.upload_all(
         _account("good"), _items(tmp_path, b"x", b"x"), "Trip", number_files=True)))
     assert [r["success"] for r in results] == [False, False]
+
+
+# ----------------------------------------------------- streamed uploads ------
+def _upload(fake, monkeypatch, path, name="a.jpg", folder="F"):
+    async def go():
+        async with drive.DriveClient(_account("good")) as d:
+            return await d.call(lambda s, t: drive_utils.upload_file(s, t, str(path), folder, name))
+    return asyncio.run(_with_server(fake, monkeypatch, go))
+
+
+def test_upload_is_streamed_not_held_in_memory(tmp_path, monkeypatch, no_backoff):
+    big = tmp_path / "big.jpg"
+    big.write_bytes(bytes(range(256)) * (16 * 1024 * 1024 // 256))           # 16 MB
+    fake = FakeDrive()
+
+    async def no_multipart(*a, **k):
+        raise AssertionError("the in-memory path must not be used")
+
+    monkeypatch.setattr(drive_utils, "_upload_multipart", no_multipart)
+    tracemalloc.start()
+    try:
+        fid = _upload(fake, monkeypatch, big)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert fake.files[fid]["md5"] == hashlib.md5(big.read_bytes()).hexdigest()
+    assert fake.files[fid]["parents"] == ["F"] and fake.resumable_done == 1
+    assert peak < 4 * 1024 * 1024, f"peak {peak / 1e6:.1f} MB while uploading a 16 MB file"
+
+
+def test_resumable_rejection_falls_back_to_multipart(tmp_path, monkeypatch, no_backoff):
+    f = tmp_path / "a.jpg"
+    f.write_bytes(b"photo bytes")
+    fake = FakeDrive()
+    fake.reject_resumable = 400
+    fid = _upload(fake, monkeypatch, f)
+    assert fake.files[fid]["md5"] == hashlib.md5(b"photo bytes").hexdigest()
+    assert fake.multipart_done == 1 and fake.resumable_done == 0
+
+
+def test_other_errors_are_not_masked_by_the_fallback(tmp_path, monkeypatch, no_backoff):
+    f = tmp_path / "a.jpg"
+    f.write_bytes(b"x")
+    fake = FakeDrive()
+    fake.reject_resumable = 403                    # e.g. storage quota: a different upload won't help
+    with pytest.raises(drive_utils.DriveHTTPError) as e:
+        _upload(fake, monkeypatch, f)
+    assert e.value.status == 403 and fake.multipart_done == 0
+
+
+def test_empty_file_uses_multipart(tmp_path, monkeypatch, no_backoff):
+    f = tmp_path / "empty.txt"
+    f.write_bytes(b"")
+    fake = FakeDrive()
+    fid = _upload(fake, monkeypatch, f)
+    assert fake.files[fid]["md5"] == hashlib.md5(b"").hexdigest() and fake.resumable_done == 0
+
+
+def test_interrupted_transfer_is_retried_from_a_fresh_session(tmp_path, monkeypatch, no_backoff):
+    f = tmp_path / "a.jpg"
+    f.write_bytes(b"0123456789" * 1000)
+    fake = FakeDrive()
+    fake.fail_put_once = True
+    fid = _upload(fake, monkeypatch, f)
+    assert fake.files[fid]["md5"] == hashlib.md5(f.read_bytes()).hexdigest()
+    assert len(fake.sessions) == 2 and fake.resumable_done == 1             # exactly one file created
+
+
+def _replace(fake, monkeypatch, path):
+    async def go():
+        async with drive.DriveClient(_account("good")) as d:
+            await d.call(lambda s, t: drive_utils.replace_file_content(s, t, str(path), "X"))
+    asyncio.run(_with_server(fake, monkeypatch, go))
+    return [c for c in fake.calls if c[0] == "PATCH"]
+
+
+def test_replace_content_is_sent_from_disk(tmp_path, monkeypatch, no_backoff):
+    f = tmp_path / "a.jpg"
+    f.write_bytes(b"new content")
+    fake = FakeDrive()
+    fake.files["X"] = {"name": "a.jpg", "parents": ["F"], "mime": "file", "md5": "old"}
+    assert len(_replace(fake, monkeypatch, f)) == 1
+    assert fake.files["X"]["md5"] == hashlib.md5(b"new content").hexdigest()
+
+
+def test_replace_falls_back_when_streaming_is_refused(tmp_path, monkeypatch, no_backoff):
+    f = tmp_path / "a.jpg"
+    f.write_bytes(b"new content")
+    fake = FakeDrive()
+    fake.files["X"] = {"name": "a.jpg", "parents": ["F"], "mime": "file", "md5": "old"}
+    fake.reject_patch = 411
+    assert len(_replace(fake, monkeypatch, f)) == 2                         # streamed, then in-memory
+    assert fake.files["X"]["md5"] == hashlib.md5(b"new content").hexdigest()

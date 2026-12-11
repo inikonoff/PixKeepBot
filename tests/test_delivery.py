@@ -45,3 +45,17 @@ def test_list_text():
     assert "001.jpg - edited, rotated upright [was: x.jpg]" in text
     assert "002.jpg - duplicate, skipped (same as 001.jpg)" in text
     assert "z.jpg - FAILED" in text
+
+
+def test_numbering_ignores_dates_and_timestamps_in_the_folder():
+    from pixkeep.delivery import _next_file_number
+
+    def nxt(*names):
+        return _next_file_number({n: set() for n in names})
+
+    assert nxt() == 1
+    assert nxt("001.jpg", "002.jpg", "003.jpg") == 4
+    assert nxt("img_007.jpg", "img_002.jpg") == 8
+    assert nxt("20241028.jpg", "1699999999.jpg", "004.jpg") == 5       # not 20241029
+    assert nxt("99999.jpg") == 100000 and nxt("100000.jpg") == 1       # the sequence ends at 5 digits
+    assert nxt("photo_2026-10-28_22-09-01.jpg", "upload_list_2026-12-01.txt", "!COMMENT.txt") == 1

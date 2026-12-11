@@ -26,6 +26,8 @@ const observer = new IntersectionObserver((entries) => {
 }, { rootMargin: "180px" });
 
 let token;
+let tokenExpires = 0;
+let renewing;
 let account;
 let folderId;
 let nextPage;
@@ -50,7 +52,22 @@ const pointers = new Map();
 let pinch;
 let zoom = { scale: 1, x: 0, y: 0 };
 
-async function api(path, { method = "GET", body, scoped = true, binary = false, signal } = {}) {
+// The server issues one-hour tokens (12 hours in total per Telegram login). Renew
+// the token a few minutes before it runs out, so an open app keeps working.
+async function renewToken() {
+  if (!token || Date.now() / 1000 < tokenExpires - 300) return;
+  if (!renewing) {
+    renewing = api("refresh", { method: "POST", scoped: false, renew: false })
+      .then((result) => { token = result.token; tokenExpires = result.expiresAt; })
+      // Past the 12-hour limit the next request fails with a clear "reopen" message.
+      .catch(() => {})
+      .finally(() => { renewing = null; });
+  }
+  await renewing;
+}
+
+async function api(path, { method = "GET", body, scoped = true, binary = false, signal, renew = true } = {}) {
+  if (renew) await renewToken();
   const headers = new Headers();
   if (token) headers.set("Authorization", `Bearer ${token}`);
   if (scoped && account) headers.set("X-PixKeep-Account", account.id);
@@ -153,11 +170,11 @@ function setView(view) {
   try { localStorage.setItem("pixkeep-view", view); } catch { /* optional preference */ }
 }
 
-function notice(message, retry) {
+function notice(message, retry, label = "Повторить") {
   const target = el("notice");
   target.replaceChildren();
   if (message) target.append(node("p", message));
-  if (retry) target.append(button("Повторить", retry));
+  if (retry) target.append(button(label, retry));
 }
 
 function folderCreatedLabel(timestamp) {
@@ -864,7 +881,9 @@ async function syncAccount(initial = false) {
       if (destination.open) destination.close();
       if (batchRename.open) batchRename.close();
       el("more").hidden = true;
-      notice(error.message, () => syncAccount(true));
+      // After an expired session "retry" cannot help: the app has to be opened again.
+      const expired = error.status === 401 && typeof tg?.close === "function";
+      notice(error.message, expired ? () => tg.close() : () => syncAccount(true), expired ? "Закрыть" : "Повторить");
     }
     return false;
   } finally {
@@ -1040,7 +1059,9 @@ async function start() {
   }
   notice("Подключаюсь…");
   try {
-    token = (await api("login", { method: "POST", body: { initData: tg.initData }, scoped: false })).token;
+    const session = await api("login", { method: "POST", body: { initData: tg.initData }, scoped: false });
+    token = session.token;
+    tokenExpires = session.expiresAt;
     await syncAccount(true);
   } catch (error) {
     notice(error.message);

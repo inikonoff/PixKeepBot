@@ -1,6 +1,7 @@
 """Scheduled upload: planning math and the whole queue lifecycle with an
 in-memory database, a fake bot and a fake pipeline/upload (no network)."""
 import asyncio
+import time
 from datetime import date, datetime, timedelta, timezone
 
 import pytest
@@ -234,20 +235,133 @@ def test_new_batch_moves_updated_queue_total_below_its_confirmation(world, monke
     asyncio.run(go())
 
 
-def test_failed_files_retry_after_first_pass_then_are_dropped(world):
+def _timed(world_uploads_wrapper_target=None):
+    """Wraps the fake upload so every call is stamped; returns the list of stamps."""
+    stamps = []
+    original = scheduler.upload_and_record
+
+    async def wrapped(*args, **kwargs):
+        stamps.append(time.monotonic())
+        return await original(*args, **kwargs)
+
+    scheduler.upload_and_record = wrapped
+    return stamps
+
+
+def test_failed_files_retry_after_a_pause_then_are_dropped(world, monkeypatch):
     store, bot, uploads, fail = world
+    monkeypatch.setattr(scheduler, "RETRY_DELAY", timedelta(seconds=0.2))
+    stamps = _timed()
     fail["names"] = {"2.jpg"}
 
     async def go():
         await scheduler.enqueue(1, 1, _refs(1, 2), "A")
         await scheduler.enqueue(1, 1, _refs(5, 1), "B")
-        await _drain()
+        await _drain(timeout=6)
 
     asyncio.run(go())
     # Each batch gets its first attempt before failed files are retried.
     assert uploads == [("A", ["1.jpg", "2.jpg"]), ("B", ["5.jpg"]), ("A", ["2.jpg"]), ("A", ["2.jpg"])]
+    # ...and retries wait RETRY_DELAY instead of hammering Telegram and Drive back to back
+    assert stamps[2] - stamps[1] >= 0.19 and stamps[3] - stamps[2] >= 0.19
     assert any("Не загрузилось после трёх попыток" in t and "2.jpg" in t for t in bot.sent)
     assert store.queue == []
+
+
+def test_status_announces_the_retry(world, monkeypatch):
+    store, bot, uploads, fail = world
+    monkeypatch.setattr(scheduler, "RETRY_DELAY", timedelta(seconds=0.3))
+    fail["names"] = {"2.jpg"}
+
+    async def go():
+        await scheduler.enqueue(1, 1, _refs(1, 2), "A")
+        await asyncio.sleep(0.15)                      # first run is over, the retry is waiting
+        assert any("повторю в" in t for t in bot.edits + bot.sent)
+        fail["names"] = set()
+        await _drain(timeout=6)
+
+    asyncio.run(go())
+    assert uploads[-1] == ("A", ["2.jpg"]) and store.queue == []
+
+
+def test_chat_lock_is_free_between_batches(world, monkeypatch):
+    """A long queue must not freeze settings, «Загрузить всё сейчас» and new files."""
+    store, bot, uploads, fail = world
+    from pixkeep.runtime import get_chat_lock
+    original = scheduler.upload_and_record
+    events = []
+
+    async def slow(*args, **kwargs):
+        events.append("start")
+        await asyncio.sleep(0.1)
+        out = await original(*args, **kwargs)
+        events.append("end")
+        return out
+
+    monkeypatch.setattr(scheduler, "upload_and_record", slow)
+
+    async def probe():
+        while not scheduler._tasks.get(1) or not scheduler._tasks[1].done():
+            async with get_chat_lock(1):
+                events.append("lock")
+            await asyncio.sleep(0.01)
+
+    async def go():
+        for i in range(3):
+            await scheduler.enqueue(1, 1, _refs(10 * i + 1, 1), f"T{i}")
+        prober = asyncio.create_task(probe())
+        await _drain(timeout=6)
+        prober.cancel()
+
+    asyncio.run(go())
+    first_end = events.index("end")
+    last_start = len(events) - 1 - events[::-1].index("start")
+    assert "lock" in events[first_end:last_start], events          # someone got in between two batches
+
+
+def test_quota_pause_can_be_overridden(world):
+    store, bot, uploads, fail = world
+    fail["quota"]["value"] = (999, 1000)
+
+    async def go():
+        await scheduler.enqueue(1, 1, _refs(1, 2), "T")
+        await _drain()
+        assert store.state[1]["paused"] and uploads == []
+        assert any(b and any(btn.callback_data == "q:force" for row in b.inline_keyboard for btn in row)
+                   for b in bot.markups)
+        await scheduler.resume(1, 1, force=True)
+        await _drain()
+
+    asyncio.run(go())
+    assert uploads == [("T", ["1.jpg", "2.jpg"])] and store.queue == []
+
+
+def test_auto_date_folder_downloads_only_a_sample(world, monkeypatch):
+    store, bot, uploads, fail = world
+    seen = []
+    original = scheduler.prepare_batch
+
+    async def spy(refs, settings, work_dir):
+        seen.append([r.message_id for r in refs])
+        return await original(refs, settings, work_dir)
+
+    monkeypatch.setattr(scheduler, "prepare_batch", spy)
+
+    async def go():
+        await scheduler.enqueue(1, 1, _refs(10, 20), None)       # 20 files, folder named by date
+        assert seen[0] == [10, 20, 29]                           # first, middle, last
+        assert store.queue[0]["folder_name"] == "27.10.26"
+        await _drain()
+        assert len(seen[1]) == 20                                # the real run still gets every file
+
+    asyncio.run(go())
+
+
+def test_exif_sample_is_spread_over_the_batch():
+    refs = _refs(1, 10)
+    assert [r.message_id for r in scheduler._exif_sample(refs)] == [1, 5, 10]
+    assert scheduler._exif_sample(refs[:2]) == refs[:2]
+    assert scheduler._exif_sample([]) == []
 
 
 def test_flush_now_uploads_everything_in_one_go(world, monkeypatch):
@@ -405,3 +519,17 @@ def test_queue_summary_has_one_copy_button_for_repeated_folder(world):
     (row,) = bot.markups[-1].inline_keyboard
     assert row[0].text == "📋 Копировать ссылку"
     assert row[0].copy_text.text == link
+
+
+def test_cleared_upload_time_does_not_crash_the_run(world):
+    store, bot, uploads, fail = world
+
+    async def go():
+        await store.queue_add(1, 1, "T", [r.to_dict() for r in _refs(1, 1)], account_email="user1@x.y")
+        await store.set_queue_state(1, 1, next_tick_at=None, flush=False)
+        store.settings["deferred_deadline"] = ""
+        await scheduler._plan_after_run(1, 1, datetime.now(timezone.utc))
+        return await store.get_queue_state(1)
+
+    state = asyncio.run(go())
+    assert state["next_tick_at"] is None and not any("остановилось" in t for t in bot.sent)

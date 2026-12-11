@@ -35,7 +35,7 @@ from pixkeep.media import NUMBERED_PREFIXES, numbered_name
 from pixkeep.oauth import TokenRevokedError, build_auth_url
 from pixkeep.runtime import LOCAL_TZ, bot, heartbeat
 
-UPLOAD_CONCURRENCY = 4
+UPLOAD_CONCURRENCY = 2   # small host; uploads stream from disk, but exiftool/Pillow run alongside
 _folder_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
 
 
@@ -69,13 +69,16 @@ def plan_uploads(names: list[str], hashes: list[str], known: dict[str, str],
     return plan
 
 
+MAX_SEQUENCE_DIGITS = 5   # 001..99999; longer numbers are dates/timestamps, not our sequence
+
+
 def _next_file_number(names: dict[str, set[str]]) -> int:
     highest = 0
     for name in names:
         stem = os.path.splitext(name)[0]
         prefix, _, suffix = stem.partition("_")
         number = suffix if prefix in NUMBERED_PREFIXES[1:] else stem
-        if number.isascii() and number.isdecimal():
+        if number.isascii() and number.isdecimal() and len(number) <= MAX_SEQUENCE_DIGITS:
             highest = max(highest, int(number))
     return highest + 1
 

@@ -16,6 +16,13 @@ async def on_flush_now(cq: CallbackQuery):
     await scheduler.flush_now(cq.from_user.id, cq.message.chat.id)
 
 
+@router.callback_query(F.data == "q:force")
+async def on_force(cq: CallbackQuery):
+    await cq.answer("Загружаю без проверки места")
+    await cq.message.edit_reply_markup(reply_markup=None)
+    await scheduler.resume(cq.from_user.id, cq.message.chat.id, force=True)
+
+
 @router.callback_query(F.data == "q:go")
 async def on_resume(cq: CallbackQuery):
     await cq.answer("Продолжаю очередь")

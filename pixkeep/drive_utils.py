@@ -5,8 +5,10 @@ API docs: https://developers.google.com/workspace/drive/api/reference/rest/v3
 Auth header format: `Authorization: Bearer <token>`.
 """
 import asyncio
+import io
 import json
 import logging
+import os
 import random
 
 import aiohttp
@@ -36,12 +38,12 @@ class RetrySession(aiohttp.ClientSession):
     """ClientSession that transparently retries transient failures.
 
     Retried: HTTP 429/5xx and network errors/timeouts. NOT retried: requests
-    with a one-shot body (FormData / streams) — callers rebuild those
-    themselves (see upload_file)."""
+    with a one-shot body (FormData / streams / open files) — callers rebuild
+    those themselves (see upload_file)."""
 
     async def _request(self, method, str_or_url, **kwargs):
         data = kwargs.get("data")
-        retryable = not isinstance(data, (aiohttp.FormData, aiohttp.StreamReader)) \
+        retryable = not isinstance(data, (aiohttp.FormData, aiohttp.StreamReader, io.IOBase)) \
             and not hasattr(data, "__aiter__")
         attempts = MAX_ATTEMPTS if retryable else 1
         for attempt in range(attempts):
@@ -72,6 +74,15 @@ class GoogleAuthError(Exception):
     """Raised on HTTP 401 so the caller can refresh the token and retry."""
 
 
+class DriveHTTPError(RuntimeError):
+    """Google answered with an unexpected status. A RuntimeError with the same
+    message as before, plus the status for callers that need to branch on it."""
+
+    def __init__(self, status: int, text: str):
+        super().__init__(f"Google API {status}: {text}")
+        self.status = status
+
+
 def _headers(token: str) -> dict:
     return {"Authorization": f"Bearer {token}"}
 
@@ -82,7 +93,7 @@ async def _check(resp: aiohttp.ClientResponse, ok=(200, 201)):
     if resp.status in ok:
         return
     text = await resp.text()
-    raise RuntimeError(f"Google API {resp.status}: {text}")
+    raise DriveHTTPError(resp.status, text)
 
 
 class ParentFolderMissing(Exception):
@@ -138,14 +149,65 @@ async def ensure_folder(session: aiohttp.ClientSession, token: str,
         return created["id"]
 
 
+# Statuses that mean "Google doesn't accept this kind of request" rather than
+# "this file can't be stored" — nothing was created, so a different upload
+# method may be tried safely.
+PROTOCOL_REJECTIONS = {400, 411, 415, 501}
+
+
 async def upload_file(session: aiohttp.ClientSession, token: str,
                       local_path: str, folder_id: str, name: str,
                       content_type: str = "application/octet-stream") -> str:
-    """Multipart upload of a single (modest-size) file into folder_id.
-    Always creates a NEW file, even if one with this name already exists
-    in folder_id — see find_file_in_folder/replace_file_content below for
-    the "don't duplicate" alternative (the replace_duplicates setting)."""
+    """Uploads one file into folder_id. Always creates a NEW file, even if one
+    with this name already exists — see find_file_in_folder/replace_file_content
+    below for the "don't duplicate" alternative (the replace_duplicates setting).
+
+    The file is STREAMED from disk through a resumable upload session, so a
+    20-50 MB photo costs a few KB of RAM instead of its size (several of them
+    are in flight at once, on a 512 MB host). If Google rejects that protocol
+    outright, the old in-memory multipart upload is used instead."""
     metadata = {"name": name, "parents": [folder_id]}
+    if os.path.getsize(local_path):
+        try:
+            return await _upload_resumable(session, token, local_path, metadata, content_type)
+        except DriveHTTPError as e:
+            if e.status not in PROTOCOL_REJECTIONS:
+                raise
+            logging.warning("resumable upload rejected (%s), using in-memory multipart: %s", e.status, e)
+    return await _upload_multipart(session, token, local_path, metadata, content_type)
+
+
+async def _upload_resumable(session, token, local_path, metadata, content_type) -> str:
+    size = os.path.getsize(local_path)
+    for attempt in range(MAX_ATTEMPTS):
+        last = attempt == MAX_ATTEMPTS - 1
+        try:
+            # 1) open a session (small JSON request, retried by RetrySession)
+            async with session.post(
+                f"{UPLOAD_API}/files", params={"uploadType": "resumable", "fields": "id"}, json=metadata,
+                headers={**_headers(token), "X-Upload-Content-Type": content_type,
+                         "X-Upload-Content-Length": str(size)},
+            ) as resp:
+                await _check(resp, ok=(200,))
+                session_uri = resp.headers["Location"]
+            # 2) stream the bytes; the open file is a one-shot body, hence the loop here
+            with open(local_path, "rb") as f:
+                async with session.put(session_uri, data=f, headers={"Content-Type": content_type}) as resp:
+                    if resp.status in RETRY_STATUSES and not last:
+                        wait = _delay(attempt, resp.headers.get("Retry-After"))
+                    else:
+                        await _check(resp, ok=(200, 201))
+                        return (await resp.json())["id"]
+        except (aiohttp.ClientConnectionError, asyncio.TimeoutError):
+            if last:
+                raise
+            wait = _delay(attempt, None)
+        logging.warning("Drive upload retry %d in %.1fs", attempt + 1, wait)
+        await asyncio.sleep(wait)
+
+
+async def _upload_multipart(session, token, local_path, metadata, content_type) -> str:
+    """Fallback: the whole file goes through memory."""
     with open(local_path, "rb") as f:
         file_bytes = f.read()
 
@@ -203,13 +265,32 @@ async def replace_file_content(session: aiohttp.ClientSession, token: str,
                                content_type: str = "application/octet-stream") -> None:
     """Overwrites an existing file's bytes in place — same file id, same
     share link, no duplicate. Used instead of upload_file when
-    find_file_in_folder found a same-named file already there."""
+    find_file_in_folder found a same-named file already there. Streamed from
+    disk like upload_file (in-memory fallback if Google rejects that)."""
+    url, params = f"{UPLOAD_API}/files/{file_id}", {"uploadType": "media"}
+    headers = {**_headers(token), "Content-Type": content_type}
+    for attempt in range(MAX_ATTEMPTS):
+        last = attempt == MAX_ATTEMPTS - 1
+        try:
+            with open(local_path, "rb") as f:
+                async with session.patch(url, params=params, data=f, headers=headers) as resp:
+                    if resp.status in RETRY_STATUSES and not last:
+                        wait = _delay(attempt, resp.headers.get("Retry-After"))
+                    elif resp.status in PROTOCOL_REJECTIONS:
+                        break
+                    else:
+                        await _check(resp, ok=(200,))
+                        return
+        except (aiohttp.ClientConnectionError, asyncio.TimeoutError):
+            if last:
+                raise
+            wait = _delay(attempt, None)
+        logging.warning("Drive content replace retry %d in %.1fs", attempt + 1, wait)
+        await asyncio.sleep(wait)
+    logging.warning("streamed replace rejected, using in-memory upload")
     with open(local_path, "rb") as f:
         file_bytes = f.read()
-    async with session.patch(
-        f"{UPLOAD_API}/files/{file_id}", params={"uploadType": "media"},
-        data=file_bytes, headers={**_headers(token), "Content-Type": content_type},
-    ) as resp:
+    async with session.patch(url, params=params, data=file_bytes, headers=headers) as resp:
         await _check(resp, ok=(200,))
 
 
