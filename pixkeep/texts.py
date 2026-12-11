@@ -262,6 +262,9 @@ def queue_status(entries: list[dict], next_at: datetime | None, paused: bool) ->
     lines = [f"🕒 <b>Очередь загрузки</b> · {batches(len(entries))}, {files(n_files)}"]
     if paused:
         lines.append("⏸ На паузе — см. сообщение выше")
+    elif next_at and any(e.get("attempts") for e in entries):
+        local = next_at.astimezone(LOCAL_TZ)
+        lines.append(f"Часть файлов не загрузилась — повторю в {local:%H:%M} по Минску")
     elif next_at:
         local = next_at.astimezone(LOCAL_TZ)
         lines.append(f"Начну загрузку всех файлов {local:%d.%m} в {local:%H:%M} по Минску")
@@ -321,7 +324,8 @@ def queue_crashed() -> str:
 def queue_no_space(email: str, free: int, need: int) -> str:
     return (f"⏸ <b>Очередь на паузе: мало места на Диске</b>\n"
             f"На {esc(email)} свободно {fmt_bytes(free)}, а очередная пачка весит {fmt_bytes(need)}.\n"
-            "<i>Освободи место или переключи аккаунт в /accounts, потом нажми «Продолжить очередь».</i>")
+            "<i>Освободи место или переключи аккаунт в /accounts и нажми «Продолжить очередь». "
+            "Если часть файлов — дубликаты и места на деле хватит, нажми «Загрузить всё равно».</i>")
 
 
 def parent_missing(name: str, queued: bool = False) -> str:
